@@ -1698,3 +1698,82 @@ func TestAnAttachAsksForItsMemberAndAnswersWithItsName(t *testing.T) {
 		t.Fatalf("after a restart, attaching the workload as its member: %+v", same)
 	}
 }
+
+func TestReadRetryPrecedesRevocation(t *testing.T) {
+	c, now := adopted(t)
+	if err := c.State(now, state(1, []api.RelayRef{relayRef}, backend("if-b", peer, "fd00::6"))); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	c.RegistrationAcked(now, 40000, relayAt, c.counter)
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	const name = "wirenet-a"
+	st := c.ns[name]
+	ns := kernel.Namespace{Name: name, Devices: []kernel.Device{{Name: c.cfg.Device, PublicKey: self, HasKey: true, ListenPort: 40000, Peers: []kernel.Peer{st.peers[peer]}}}}
+	if len(c.Settled()) != 1 || len(st.peers) != 1 {
+		t.Fatal(c.Pending())
+	}
+	now = now.Add(c.cfg.ResyncEvery)
+	c.Tick(now)
+	check := func(want int) {
+		t.Helper()
+		count := 0
+		for _, a := range c.Actions(now) {
+			switch a.(type) {
+			case Observe:
+				count++
+			case RunBatch:
+				t.Fatal("write before read completed")
+			}
+		}
+		if count != want {
+			t.Fatalf("got %d reads, want %d: %v", count, want, c.Pending())
+		}
+	}
+	check(1)
+	if err := c.State(now, state(2, nil)); err != nil {
+		t.Fatal(err)
+	}
+	for _, wait := range []time.Duration{c.cfg.RetryMin, 2 * c.cfg.RetryMin} {
+		c.Observed(now, kernel.Namespace{Name: name}, errors.New("transient"))
+		if next := c.NextWake(now); !next.Equal(now.Add(wait)) {
+			t.Fatalf("wake in %v, want %v", next.Sub(now), wait)
+		}
+		check(0)
+		now = now.Add(wait)
+		c.Tick(now)
+		check(1)
+		check(0)
+	}
+	c.Observed(now, ns, nil)
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	if len(st.peers) != 0 || len(c.Settled()) != 1 {
+		t.Fatalf("revocation stalled: %v", c.Pending())
+	}
+}
+
+func TestReadRetryDuringDetach(t *testing.T) {
+	c, now := adopted(t)
+	c.Detach(now, 1, "if-a")
+	drive(c, now, func(RunBatch) error { return errors.New("partial delete") })
+	for _, a := range c.Actions(now) {
+		if o, ok := a.(Observe); ok {
+			c.Observed(now, kernel.Namespace{Name: o.Namespace}, errors.New("transient"))
+		}
+	}
+	now = now.Add(c.cfg.RetryMax)
+	c.Tick(now)
+	drive(c, now, succeed) // The retry finds the namespace gone.
+	for _, a := range c.Actions(now) {
+		if r, ok := a.(Reply); ok && r.Request == 1 && r.Err == nil {
+			return
+		}
+	}
+	t.Fatal(c.Pending())
+}

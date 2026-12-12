@@ -188,30 +188,22 @@ func (s *Server) watch(ctx context.Context, w Watcher) {
 	}
 }
 
-// sweep heartbeats, then sweeps in batches until a batch comes back short.
+// sweep runs maintenance transactions until one comes back short.
 func (s *Server) sweep(ctx context.Context) {
-	var gap time.Duration
-	if _, err := s.update(ctx, "heartbeat", func(tx store.Tx) error {
-		var err error
-		gap, err = s.plane.Heartbeat(tx, s.now())
-		return err
-	}); err != nil {
-		s.log.Warn().Err(err).Msg("heartbeat failed")
-		return
-	}
-	if gap > 0 {
-		s.log.Warn().Dur("gap", gap).Msg("heartbeat resumed after a gap; lease expiry held for as long again")
-	}
 	for {
-		var n int
+		var result cp.SweepResult
 		if _, err := s.update(ctx, "sweep", func(tx store.Tx) error {
 			var err error
-			n, err = s.plane.Sweep(tx, s.now())
+			result, err = s.plane.Sweep(tx, s.now())
 			return err
 		}); err != nil {
 			s.log.Warn().Err(err).Msg("sweep failed")
 			return
 		}
+		if result.Gap > 0 {
+			s.log.Warn().Dur("gap", result.Gap).Msg("heartbeat resumed after a gap; lease expiry held for as long again")
+		}
+		n := result.Changed
 		s.m.swept.Add(float64(n))
 		if n > 0 {
 			s.log.Info().Int("interfaces", n).Msg("swept leases, drains and retention")

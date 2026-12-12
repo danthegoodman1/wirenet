@@ -761,3 +761,11 @@ Status ledger:
 | Complete | Gate | High-effort `/code-review`, findings fixed or recorded | Three rounds; every finding fixed except two recorded in SPEC.md "Credentials": a bad token's indexed store read, and a creation's inability to unset a defaulted bound. |
 | Complete | Gate | Codex CLI review after the code review, findings fixed or recorded | `codex review --uncommitted`: no actionable findings. A security pass found three: polls of a lost network (fixed), the interface-identifier conflict (recorded in SPEC.md), an extra edge read on bounded replacements (fixed). A pass over those fixes found two: the attach answer after a rescope and a late attach answer's merge (both fixed). A third pass found none. |
 | Complete | Gate | The EC2 fleet destroyed after its runs | `terraform destroy`: 20 resources destroyed, state empty; no wirenet instance, key pair, placement group or VPC left in us-east-1. |
+
+## Phase 15 — Review follow-up
+
+The scope, gates and evidence live in [REVIEW_PLAN.md](REVIEW_PLAN.md). Keep the original build history above as a record of the results at the time.
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| In Progress | Work | 15A · Recovery after partial failure | Review phases 1–3 record the read retry, interrupted socket cleanup and lease recovery regressions. |

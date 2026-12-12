@@ -846,6 +846,19 @@ func TestASweepKeepsConnectionsThroughALiveService(t *testing.T) {
 	if _, err := held.Write([]byte("still here")); err != nil {
 		t.Fatalf("the connection broke: %v", err)
 	}
+	// A failed socket dump during a flush must leave the translation for
+	// the next agent's sweep. It has no other way to identify held.
+	h, err := k.open(a.ns)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diag := h.diag
+	h.diag = &sockDiag{fd: -1}
+	_, err = k.Run(kernel.Op{Kind: kernel.Flush, Namespace: a.ns, Addrs: []netip.Addr{b.addr}})
+	h.diag = diag
+	if !errors.Is(err, unix.EBADF) {
+		t.Fatalf("expected failed socket dump, got %v", err)
+	}
 	res, err = k.Run(kernel.Op{Kind: kernel.Sweep, Namespace: a.ns, Addrs: []netip.Addr{a.addr, a.a4}, Prefixes: prefixes})
 	if err != nil {
 		t.Fatal(err)

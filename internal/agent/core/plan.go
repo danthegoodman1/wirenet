@@ -24,6 +24,12 @@ func (c *Core) Actions(now time.Time) []Action {
 		if st.busy || !st.dirty || st.observe || now.Before(st.retryAt) {
 			continue
 		}
+		if st.readDue {
+			st.readDue = false
+			st.observe = true
+			c.emit(Observe{Namespace: name})
+			continue
+		}
 		st.dirty = false
 		i := c.ifaces[st.iface]
 		ops := c.plan(now, st, i)
@@ -535,16 +541,19 @@ func (c *Core) Observed(now time.Time, ns kernel.Namespace, err error) {
 	}
 	st.observe = false
 	st.dirty = true
+	if err != nil && !errors.Is(err, kernel.ErrNoNamespace) {
+		st.readDue = true
+		st.readFailures++
+		st.retryAt = now.Add(c.backoff(st.readFailures))
+		c.Stats.Failures++
+		return
+	}
+	st.readFailures = 0
 	if errors.Is(err, kernel.ErrNoNamespace) {
 		st.exists = false
 		if c.lost(st) {
 			c.scan()
 		}
-		return
-	}
-	if err != nil {
-		st.observe = true
-		st.retryAt = now.Add(c.backoff(st.failures + 1))
 		return
 	}
 	st.exists = true

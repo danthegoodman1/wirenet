@@ -2,6 +2,7 @@ package kmodel
 
 import (
 	"errors"
+	"net/netip"
 	"testing"
 
 	"github.com/danthegoodman1/wirenet/internal/kernel"
@@ -75,5 +76,24 @@ func TestANameOpenedAgainReleasesTheNamespaceItUsedToReach(t *testing.T) {
 	}
 	if _, ok := k.PortOwner(7001); !ok {
 		t.Fatal("the new namespace has no device")
+	}
+}
+
+func TestCleanupCanResumeAfterSocketDestruction(t *testing.T) {
+	k := New()
+	device(t, k, "a", 7000)
+	addr := netip.MustParseAddr("fd00::1")
+	ns := k.named["a"]
+	ns.AddFlow(Flow{ID: 1, Remote: addr, Dialed: netip.MustParseAddr("fd00::5")})
+	op := kernel.Op{Kind: kernel.Flush, Namespace: "a", Addrs: []netip.Addr{addr}}
+	k.BeforeFlowDelete = func() error { return errors.New("interrupted") }
+	r, err := k.Run(op)
+	if err == nil || r.Sockets != 1 || !ns.Flows[1].Closed || r.Conntrack != 0 {
+		t.Fatalf("partial cleanup: %+v %v", r, err)
+	}
+	k.BeforeFlowDelete = nil
+	r, err = k.Run(kernel.Op{Kind: kernel.Sweep, Namespace: "a", Prefixes: []netip.Prefix{netip.MustParsePrefix("fd00::/64")}})
+	if err != nil || r.Sockets != 0 || r.Conntrack != 1 || len(ns.Flows) != 0 {
+		t.Fatalf("resume: %+v %v", r, err)
 	}
 }

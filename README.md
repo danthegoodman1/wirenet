@@ -259,7 +259,7 @@ A change sends one message to each host with a policy-connected interface. Each 
 | Change | Order |
 |---|---|
 | Add a backend | Install its peer, then add its slots |
-| Remove a backend | Remove its slots; after a grace period, remove its peer, flush its conntrack entries and destroy the sockets addressed to it |
+| Remove a backend | Remove its slots; after a grace period, remove its peer, destroy its sockets and then remove their conntrack entries |
 | Revoke an interface | Remove its slots, peer, conntrack entries and sockets at once |
 
 Each client flips in one step. Across clients the change is eventually consistent, and each agent reports how long its namespaces took to settle (`wirenet_agent_convergence_seconds`).

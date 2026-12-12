@@ -1034,10 +1034,27 @@ func (p *Plane) Renew(tx store.Tx, now time.Time, host model.HostID, ids []model
 // SweepBatch bounds how much one sweep transaction changes.
 const SweepBatch = 64
 
-// Sweep revokes expired leases, ends drains whose grace period has passed,
+// SweepResult describes one committed maintenance transaction.
+type SweepResult struct {
+	Changed int
+	Gap     time.Duration
+}
+
+// Sweep records a heartbeat before considering any lease, even on the
+// second batch or a transaction retry. A store outage can delay either.
+func (p *Plane) Sweep(tx store.Tx, now time.Time) (SweepResult, error) {
+	gap, err := p.Heartbeat(tx, now)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	n, err := p.sweep(tx, now)
+	return SweepResult{Changed: n, Gap: gap}, err
+}
+
+// sweep revokes expired leases, ends drains whose grace period has passed,
 // and deletes interfaces past retention. It reports how many interfaces it
 // changed; a caller sweeps again while that is SweepBatch.
-func (p *Plane) Sweep(tx store.Tx, now time.Time) (int, error) {
+func (p *Plane) sweep(tx store.Tx, now time.Time) (int, error) {
 	changed := 0
 	resumes, err := metaTime(tx, metaExpiryResumes)
 	if err != nil {

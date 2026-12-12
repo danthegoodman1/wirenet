@@ -735,7 +735,7 @@ func TestExpiryWaitsOutTheControlPlanesDowntime(t *testing.T) {
 			return nil
 		})
 		// An agent that never renews loses its lease once the wait ends.
-		f.update(func(tx store.Tx) error { _, err := f.p.Sweep(tx, f.now.Add(down+time.Second)); return err })
+		f.sweepThrough(f.now.Add(time.Minute), f.now.Add(down+time.Second))
 		f.s.View(context.Background(), func(tx store.ReadTx) error {
 			got, _ := tx.Interface(i.ID)
 			if got.State != api.Revoked {
@@ -755,6 +755,15 @@ func (f *fixture) heartbeat() time.Duration {
 		return err
 	})
 	return gap
+}
+
+// sweepThrough advances a running replica without simulating another outage.
+func (f *fixture) sweepThrough(from, until time.Time) {
+	step := f.p.Config.LeaseTTL / 3
+	for from.Before(until) {
+		from = from.Add(min(step, until.Sub(from)))
+		f.sweep(from)
+	}
 }
 
 func (f *fixture) sweep(at time.Time) {
@@ -798,7 +807,7 @@ func TestExpiryHoldsThroughAStoreOutage(t *testing.T) {
 					t.Fatalf("the first sweep after the outage left the lease %s", st)
 				}
 				// An agent that never renews loses its lease once the hold ends.
-				f.sweep(f.now.Add(gap + time.Second))
+				f.sweepThrough(f.now, f.now.Add(gap+time.Second))
 				if st := f.interfaceState(i.ID); st != api.Revoked {
 					t.Fatalf("the lease is %s after the hold", st)
 				}
@@ -1088,6 +1097,26 @@ func TestStateUpdatesCarryOnlyChangedNetworks(t *testing.T) {
 		b, _ := json.Marshal(again.Networks)
 		if string(a) != string(b) {
 			t.Fatal("a full state and a delta applied to the previous state differ")
+		}
+	})
+}
+
+func TestEveryExpiryBatchChecksTheHeartbeat(t *testing.T) {
+	eachStore(t, func(t *testing.T, f *fixture) {
+		f.network(api.CreateNetwork{Name: "n"})
+		f.service("n", "a", false)
+		i, _ := f.attach("h", "n", "a")
+		other, _ := f.attach("h", "n", "a")
+		f.heartbeat()
+		gap := 2 * f.p.Config.LeaseTTL
+		f.now = f.now.Add(gap)
+		f.sweep(f.now)
+		if f.interfaceState(i.ID) != api.Live {
+			t.Fatal("expired before checking the heartbeat gap")
+		}
+		f.update(func(tx store.Tx) error { return f.p.Revoke(tx, f.now, other.ID) })
+		if f.interfaceState(other.ID) != api.Revoked {
+			t.Fatal("explicit revocation held")
 		}
 	})
 }

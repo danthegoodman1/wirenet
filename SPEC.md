@@ -428,6 +428,10 @@ Each scoped principal gets a token bucket for its writes and a cap on its calls 
 
 ### Convergence
 
+A namespace with an uncertain write must be observed before planning the next one. A failed observation retries with bounded backoff, including during teardown. Other namespaces continue independently.
+
+A flush and a restart sweep snapshot connected sockets with their kernel cookies, then read both conntrack families. They destroy sockets that match the selected original tuples before deleting the translations. A failed dump or destroy leaves the translations available for a retry. A deletion failure holds up address reuse. Every lease sweep records its heartbeat and checks the recovery hold in the same transaction, including later batches and serialization retries.
+
 Steady-state traffic involves no lookup and no control-plane participation. A change to a service produces one update per host holding a policy-connected interface.
 
 **The control plane pushes to hosts, not to namespaces.** One message per host carries the deltas for every namespace on it, and the agent applies them as a batch of netlink operations. The push is an HTTP long poll on the host's generation, answered with every network whose state changed since the generation the agent holds; a commit wakes the polls it concerns, and replicas sharing one Postgres wake each other through `LISTEN`/`NOTIFY`. Fan-out therefore scales with the fleet rather than with the network:

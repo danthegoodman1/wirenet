@@ -160,7 +160,7 @@ func (w *World) sendData(f *flow) {
 		return
 	}
 	entry, ok := f.ns.Flows[f.id]
-	if !ok {
+	if !ok || entry.Closed {
 		f.state = dropped
 		return
 	}
@@ -231,7 +231,7 @@ func (w *World) receiveWG(h *hostNode, dev *kmodel.Device, src netip.AddrPort, p
 		return
 	}
 	if p.data {
-		if _, ok := ns.Flows[p.flow+serverFlow]; !ok {
+		if entry, ok := ns.Flows[p.flow+serverFlow]; !ok || entry.Closed {
 			return
 		}
 	} else if ns.Rules == nil || !ns.Rules.Admit(p.src, p.proto, p.port) {

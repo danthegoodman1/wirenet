@@ -277,6 +277,10 @@ func (h *hostNode) carry(a agentcore.Action) {
 	case agentcore.Observe:
 		name := a.Namespace
 		h.later(0, func() {
+			if h.w.faultsOn && h.w.opts.OpFailPermille > 0 && h.opFail.Permille(h.w.opts.OpFailPermille) {
+				h.core.Observed(now(), kernel.Namespace{Name: name}, fmt.Errorf("injected read failure"))
+				return
+			}
 			ns, err := h.kernel.Namespace(name, h.cfg.AliasPrefix())
 			ns.Name = name
 			h.core.Observed(now(), ns, err)

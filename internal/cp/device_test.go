@@ -186,14 +186,14 @@ func TestADeviceLeaseEndsWithItsTerm(t *testing.T) {
 		if _, err := f.device("shop", "dev", gw.ID, MaxDeviceTTL+time.Hour); err == nil {
 			t.Fatal("a term past the maximum was accepted")
 		}
-		laptop, err := f.device("shop", "dev", gw.ID, time.Hour)
+		laptop, err := f.device("shop", "dev", gw.ID, time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// The gateway's agent keeps renewing its own lease; nothing renews
 		// the machine's.
-		for range 3 {
-			f.now = f.now.Add(25 * time.Minute)
+		for range 7 {
+			f.now = f.now.Add(10 * time.Second)
 			f.update(func(tx store.Tx) error {
 				if _, err := f.p.Renew(tx, f.now, f.host("edge"), []model.InterfaceID{gw.ID, laptop.ID}); err != nil {
 					return err

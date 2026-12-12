@@ -328,7 +328,11 @@ type nsState struct {
 	checking bool
 	busy     bool
 	dirty    bool
-	observe  bool
+	observe  bool // A read is in flight.
+	// readDue blocks writes until a fresh observation. A failed read leaves
+	// this set, with retryAt bounding the next attempt.
+	readDue      bool
+	readFailures int
 	// revision is the network revision last reconciled against.
 	revision uint64
 	// nextDrain is when the earliest draining peer's grace ends.

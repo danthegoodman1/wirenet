@@ -480,7 +480,7 @@ func (c *Core) Tick(now time.Time) {
 		c.scan()
 		for _, name := range slices.Sorted(maps.Keys(c.ns)) {
 			st := c.ns[name]
-			if i, ok := c.ifaces[st.iface]; ok && i.phase == ready && !st.busy && !st.observe {
+			if i, ok := c.ifaces[st.iface]; ok && i.phase == ready && !st.busy && !st.observe && !st.readDue {
 				st.observe = true
 				c.emit(Observe{Namespace: name})
 			}

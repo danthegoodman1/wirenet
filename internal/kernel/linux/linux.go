@@ -455,19 +455,45 @@ func setPeers(h *nsHandles, name string, updates []kernel.PeerUpdate) error {
 // the workload's own and is never flushed.
 func flush(h *nsHandles, match func(netip.Addr) bool, sweep bool) (kernel.Result, error) {
 	var r kernel.Result
-	cm := &conntrackMatch{match: match, senders: sweep, carried: map[flowTuple]bool{}}
-	for _, family := range []netlink.InetFamily{unix.AF_INET, unix.AF_INET6} {
-		n, err := h.nl.ConntrackDeleteFilters(netlink.ConntrackTable, family, cm)
-		if err != nil {
-			return r, fmt.Errorf("conntrack: %w", err)
-		}
-		r.Conntrack += int(n)
+	// Keep conntrack as the recovery record until every matching socket
+	// has gone. Take socket IDs first, so a socket reusing a tuple after
+	// the snapshot cannot be destroyed by this pass (SOCK_DESTROY takes
+	// the original inet_diag cookie).
+	sockets, err := h.diag.connected()
+	if err != nil {
+		return r, err
 	}
-	n, err := h.diag.destroyMatching(func(s sock) bool {
+	cm := &conntrackMatch{match: match, senders: sweep, carried: map[flowTuple]bool{}}
+	families := []netlink.InetFamily{unix.AF_INET, unix.AF_INET6}
+	for _, family := range families {
+		flows, err := h.nl.ConntrackTableList(netlink.ConntrackTable, family)
+		if err != nil {
+			return r, fmt.Errorf("list conntrack: %w", err)
+		}
+		for _, f := range flows {
+			if cm.selects(f) {
+				cm.carried[original(f)] = true
+			}
+		}
+	}
+	n, err := h.diag.destroyMatching(sockets, func(s sock) bool {
 		return cm.carried[flowTuple{s.proto, s.local, s.remote}] || !sweep && match(s.remote.Addr())
 	})
 	r.Sockets = n
-	return r, err
+	if err != nil {
+		return r, err
+	}
+	for _, family := range families {
+		n, err := h.nl.ConntrackDeleteFilters(netlink.ConntrackTable, family, cm)
+		r.Conntrack += int(n)
+		if err != nil {
+			return r, fmt.Errorf("conntrack: %w", err)
+		}
+	}
+	if cm.retry {
+		return r, errors.New("new matching flow during conntrack cleanup")
+	}
+	return r, nil
 }
 
 // flowTuple is a flow's protocol and original source and destination, as a
@@ -484,16 +510,32 @@ type conntrackMatch struct {
 	match   func(netip.Addr) bool
 	senders bool
 	carried map[flowTuple]bool
+	retry   bool
+}
+
+func original(f *netlink.ConntrackFlow) flowTuple {
+	return flowTuple{f.Forward.Protocol, tupleEnd(f.Forward.SrcIP, f.Forward.SrcPort), tupleEnd(f.Forward.DstIP, f.Forward.DstPort)}
 }
 
 func (c *conntrackMatch) MatchConntrackFlow(f *netlink.ConntrackFlow) bool {
+	if !c.selects(f) {
+		return false
+	}
+	// Never discard a translation absent from the socket cleanup pass.
+	if !c.carried[original(f)] {
+		c.retry = true
+		return false
+	}
+	return true
+}
+
+func (c *conntrackMatch) selects(f *netlink.ConntrackFlow) bool {
 	ips := []net.IP{f.Forward.SrcIP, f.Reverse.SrcIP}
 	if !c.senders {
 		ips = append(ips, f.Forward.DstIP, f.Reverse.DstIP)
 	}
 	for _, ip := range ips {
 		if a, ok := netip.AddrFromSlice(ip); ok && !a.Unmap().IsLoopback() && c.match(a.Unmap()) {
-			c.carried[flowTuple{f.Forward.Protocol, tupleEnd(f.Forward.SrcIP, f.Forward.SrcPort), tupleEnd(f.Forward.DstIP, f.Forward.DstPort)}] = true
 			return true
 		}
 	}

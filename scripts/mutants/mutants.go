@@ -59,7 +59,7 @@ const (
 	// drops.
 	removeUnwanted = "\tfor _, key := range slices.SortedFunc(maps.Keys(st.peers), compareKey) {\n\t\tif want[key] {\n"
 	// destroyFlushed is the kernel's destruction of a flush's sockets.
-	destroyFlushed = "n, err := h.diag.destroyMatching(func(s sock) bool {\n\t\treturn cm.carried[flowTuple{s.proto, s.local, s.remote}] || !sweep && match(s.remote.Addr())\n\t})"
+	destroyFlushed = "n, err := h.diag.destroyMatching(sockets, func(s sock) bool {\n\t\treturn cm.carried[flowTuple{s.proto, s.local, s.remote}] || !sweep && match(s.remote.Addr())\n\t})"
 	// appendLog is the relay committer's write of registrations to its log.
 	appendLog = "\t\t\tif err := s.disk.Append(batch); err != nil {\n\t\t\t\treturn fmt.Errorf(\"registration log: %w\", err)\n\t\t\t}\n"
 )
@@ -231,7 +231,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "kernel-flush-skips-socket-destroy",
 		Breaks: "a flush destroys the sockets addressed to a removed peer (SOCK_DESTROY), since flushing conntrack leaves them",
-		Edits:  []Edit{{linuxKernel, destroyFlushed, "n, err := 0, error(nil)"}},
+		Edits:  []Edit{{linuxKernel, destroyFlushed, "_ = sockets\n n, err := 0, error(nil)"}},
 		Catch:  []string{"kernel"},
 	},
 	{
