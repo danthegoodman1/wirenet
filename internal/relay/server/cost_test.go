@@ -1,16 +1,19 @@
 package server
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/netip"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/rs/zerolog"
 	"golang.org/x/net/ipv4"
 
 	"github.com/danthegoodman1/wirenet/internal/api"
+	"github.com/danthegoodman1/wirenet/internal/regproto"
 )
 
 // benchBatch supplies complete datagrams without kernel scheduling noise.
@@ -89,4 +92,47 @@ func BenchmarkReader(b *testing.B) {
 			}
 		})
 	}
+}
+
+// BenchmarkRegistrationBurst exercises the actual UDP reader, durable
+// commit and acknowledgment. Disable pacing for this loopback fixture
+// so each successive counter can be verified in the same burst.
+func BenchmarkRegistrationBurst(b *testing.B) {
+	e := newEdge(b)
+	cfg := DefaultConfig()
+	cfg.Core.RegistrationRate = 0
+	s, err := New(cfg, &fakeCP{st: e.st}, b.TempDir(), NewMetrics(prometheus.NewRegistry(), 16), zerolog.Nop())
+	if err != nil {
+		b.Fatal(err)
+	}
+	s.table.Load(e.st)
+	ctx, cancel := context.WithCancel(b.Context())
+	done := make(chan error, 1)
+	go func() { done <- s.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			b.Error(err)
+		}
+	}()
+	<-s.Ready()
+	a := udp(b)
+	const burst = 16
+	var counter uint64
+	for b.Loop() {
+		for i := range burst {
+			reg := regproto.Encode(e.keyA, e.ab, counter+uint64(i)+1)
+			if _, err := a.WriteToUDPAddrPort(reg[:], e.ab); err != nil {
+				b.Fatal(err)
+			}
+		}
+		for range burst {
+			data, from := recvAny(a, 2*time.Second)
+			counter++
+			if n, ok := regproto.AckCounter(data); !ok || n != counter || from != e.ab {
+				b.Fatalf("acknowledgment %d from %s, want %d from %s", n, from, counter, e.ab)
+			}
+		}
+	}
+	b.ReportMetric(float64(counter), "acks")
 }

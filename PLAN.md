@@ -770,7 +770,7 @@ The scope, gates and evidence live in [REVIEW_PLAN.md](REVIEW_PLAN.md). Keep the
 | --- | --- | --- | --- |
 | Complete | Work | 15A · Recovery after partial failure | Review phases 1–3 record the read retry, interrupted socket cleanup and lease recovery regressions. |
 | Complete | Work | 15B · Attach handover | Review phase 4 records binding validation and per-interface DNS results. |
-| In Progress | Work | 15C · Paths and relay availability | Review phases 5 and 7 record admission, endpoint recovery, counter reservations and reader supervision. |
+| Complete | Work | 15C · Paths and relay availability | Review phases 5 and 7 record admission, endpoint recovery, counter reservations and reader supervision. |
 | Complete | Work | 15D · Planned removal | Review phase 8 records the quiesce API and dual-stack echo checks. |
 | Complete | Work | 15E · Service slot coverage | Review phase 9 records the capacity test, independent simulator check and Linux rewrite measurements. |
-| In Progress | Work | 15F · Churn and relay memory | Review phases 6 and 7 track the cache, graph, drain and receive batch changes. |
+| Complete | Work | 15F · Churn and relay memory | [Review measurements](SPEC.md#review-measurements) cover memory and PostgreSQL, 8,192 lease cycles, real UDP readers and local traffic. Review phases 6 and 7 record the trade-offs. |

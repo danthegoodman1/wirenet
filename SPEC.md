@@ -548,6 +548,66 @@ No connection migrates. A workload that moves breaks its established connections
 
 ## Measured
 
+### Review measurements
+
+Compared [7ec2981](https://github.com/danthegoodman1/wirenet/commit/7ec2981fd1b5f0bf15940b8e12d289a985849106) with the review stack through [14b3956](https://github.com/danthegoodman1/wirenet/commit/14b3956327365596e29f5b57f006b0c5f150dbd2). Both trees ran the same prebuilt benchmark harnesses from this PR. The baseline used the same `testing.TB` signatures on three relay test helpers for the registration benchmark. All local measurements here used a 24-thread Intel Core Ultra 9 285, Linux 7.0.0-38-generic, Go 1.27.3 and GOMAXPROCS 3. Only one measurement job ran at a time. Values are medians of three run means unless otherwise specified.
+
+#### Control-plane costs
+
+| Operation | Main | Stack | Allocated bytes per operation, main → stack |
+| --- | ---: | ---: | ---: |
+| Sparse rule, memory | 87.71 ms | 0.240 ms | 262,854,220 → 689,713 |
+| Sparse rule, PostgreSQL | 92.35 ms | 0.712 ms | 263,225,542 → 1,093,681 |
+| 64 drains, memory | 2.07 ms | 0.042 ms | 6,232,659 → 84,136 |
+| 64 drains, PostgreSQL | 13.19 ms | 1.76 ms | 10,524,222 → 219,725 |
+| Cold compile, memory | 8.21 ms | 5.45 ms | 10,318,060 → 10,972,452 |
+| Degree-20 attach, memory | 2.22 ms | 2.29 ms | 3,504,378 → 3,188,224 |
+
+`BenchmarkSparseRule` uses a gateway, a development machine and 383 workloads on one host. Only eight web interfaces and eight database interfaces are named by the new rule. The gateway made the previous implementation materialize every pair, even on this one host. `BenchmarkDrainBatch` completes 64 drains on one network. Each rule or drain iteration checks the operation and rolls the transaction back to the same input. Five iterations per rule run and ten per drain run. PostgreSQL 18 ran locally in an isolated container limited to two CPUs, accessed by Unix socket.
+
+`BenchmarkColdCompile` checks all 8,000 directed peer records per compilation over 220 interfaces and two relays, 20 iterations per run. Compilation got faster while allocating about 6% more per cold build. The degree-20 `BenchmarkAttach` uses that same network. Three short runs of 20 operations measured 2.23 ms on main and 2.36 ms on the stack. The table uses a longer check with five interleaved runs of 200 successful operations per version. Run means overlapped (1.99–2.42 ms on main, 1.90–2.29 ms on the stack). The stack’s median was 3% slower with 9% less allocation. Attach measures the transaction through the deliberate rollback. It excludes device creation and the first connection.
+
+`BenchmarkCacheChurn` pushes 8,192 revisions of one network with 32 peers each through a cache of capacity 4,096. After a forced GC the median live heap increase fell from 28,836,368 to 7,920 bytes. The exact number of retrievable revisions fell from 4,096 to one. Total allocation across all revisions increased from 58.2 to 60.7 MB. These measurements isolate cache retention, excluding store history and concurrent readers that still reference older snapshots.
+
+A separate `BenchmarkLeaseChurn` run advanced the memory store’s clock by ten seconds per attach, host poll, release and sweep cycle. All 8,192 cycles returned the attached interface. After GC, process live heap at 4,096 and 8,192 cycles measured 91.50 and 92.05 MB on main, 260,488 and 260,616 bytes on the stack. The timed attach and poll portion excludes request and key generation. Its p50 rose from 59.6 to 66.4 µs while p99 fell from 283 to 246 µs. Total run time rose from 1.59 to 1.70 seconds. This one-host fixture exceeds both the ten-minute retention window and the revision capacity of the old cache.
+
+#### Relay costs
+
+| Reader workload | Main | Stack |
+| --- | ---: | ---: |
+| Receive payload storage at rest, per port | 578,048 B | 18,064 B |
+| Live Go heap per idle port, 16 ports | 636,444 B | 21,216 B |
+| Live Go heap per idle port, 128 ports | 636,014 B | 20,905 B |
+| Resident set increase per idle port, 16 ports | 24,320 B | 9,472 B |
+| Resident set increase per idle port, 128 ports | 20,800 B | 4,224 B |
+| 32-packet burst, 1,400 bytes | 2,159 ns/packet | 1,072 ns/packet |
+| 8,192 packets, 1,400 bytes | 127.7 ns/packet | 67.9 ns/packet |
+| 8,192 packets, 9,032 bytes | 125.7 ns/packet | 64.2 ns/packet |
+
+`BenchmarkReader` supplies synthetic reads and checks every write count and packet length. It includes initialization and packet decisions, excludes syscalls and payload copying, and ran for 150 ms per sample. Both long cases reached a batch width of 64. The idle width fell to two, preserving room for full-size datagrams.
+
+`BenchmarkIdleReaders` opened real loopback UDP sockets and waited for every goroutine to enter its first batch read. Each sample subtracted the pre-open process baseline after forcing GC and returning unused memory to the OS before both readings. Live Go heap comes from `runtime.MemStats.HeapAlloc`, resident pages from `/proc/self/statm`. A reserved buffer can have untouched pages. The process-wide resident deltas vary with allocation history and exclude kernel socket memory.
+
+`BenchmarkRegistrationBurst` sends 16 successive claims over UDP loopback to one port with test pacing disabled. It checks every acknowledgment, including the counter and source port, through the normal durable commit path. All 4,800 acknowledgments per version arrived. Across three runs of 100 bursts, the median run mean was 153 µs on main and 155 µs on the stack.
+
+#### Namespace lab
+
+The `paths` plan ran once per checkout in isolated Linux namespaces with the memory store, a 1,380-byte MTU, one-second windows and four parallel streams. Each path reached the server. The relay’s forwarded byte counter also had to cover the many-stream delivery. The gateway ran on the same middle node. All nodes share one kernel, so CPU includes both ends and background work on the host.
+
+| Path | One stream, Gbit/s | Four streams, Gbit/s | Four-stream retransmits | Gbit per busy CPU-second |
+| --- | ---: | ---: | ---: | ---: |
+| Plain TCP | 35.98 → 29.66 | 139.32 → 136.41 | 0 → 0 | 21.81 → 21.74 |
+| Ciphertext relay | 3.27 → 3.52 | 3.23 → 3.69 | 222 → 208 | 0.60 → 0.66 |
+| Terminating gateway | 5.11 → 5.15 | 5.29 → 5.16 | 160 → 96 | 0.55 → 0.53 |
+
+One-byte relay round trips had idle p50/p99 of 43/184 µs on main and 48/223 µs on the stack. Under load the same percentiles went from 7.1/8.9 to 5.5/7.6 ms. The short windows and variation in the controls limit these results to a local regression check. The EC2 figures below are unchanged.
+
+The `attach` plan reached a remote peer in all 20 measured rounds at degree 20 after one warmup. Time from request to first connection went from 18.4 to 17.9 ms at p50 and from 49.1 to 48.5 ms at maximum. The `converge` plan ran 30 clients over three hosts under four churn workers per host. All 30 settled in each change. Background churn completed 379 attach/detach pairs on main and 394 on the stack with zero failures. Cold replacement p99 went from 11.9 to 19.5 ms, warm removal from 10.7 to 9.7 ms. The 10 ms client sampling interval limits interpretation of differences this small. Both builds were within the local checks for the 100 ms attach and 250 ms convergence targets.
+
+The [CI failover run](https://github.com/danthegoodman1/wirenet/actions/runs/48989017286/job/150678996768) on an Ubuntu GitHub runner re-established traffic in 702 ms for a fresh connection and echoed on an existing roamed connection in 823 ms after the alternate relay died. A local replay measured 1,052 ms and 818 ms respectively. The local fresh-dial sample exceeded the one-second target even though the end-to-end test allows three seconds. It measures successive attempts with a 300 ms timeout and a 50 ms pause (`e2e.timeToReach`). These are individual observations. The roamed case moves one sender to the alternate relay, verifies both actual endpoints, kills that relay and sends on the established connection while the server waits for a request.
+
+### Host operations
+
 Four substrates, because anything bound by an RCU grace period is sensitive to the kernel and the hypervisor, and the difference is large enough to matter: a KVM guest on kernel 6.8, a microVM on kernel 6.18, and an EC2 c6i.xlarge (Nitro, Ice Lake) on Ubuntu's AWS kernel 7.0, all 4 vCPU; and a bare-metal desktop, an Intel Core Ultra 9 285 with 24 threads on Linux 7.0, which is no hypervisor and six times the cores. Every call is checked and every step asserts its post-condition; `cmd/hostbench` reproduces this table.
 
 | Operation | KVM, 6.8 | microVM, 6.18 | c6i.xlarge, 7.0 | Core Ultra 9, 7.0 |

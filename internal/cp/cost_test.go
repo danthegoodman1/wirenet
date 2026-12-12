@@ -2,7 +2,9 @@ package cp
 
 import (
 	"errors"
+	"fmt"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -154,5 +156,56 @@ func BenchmarkDrainBatch(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// BenchmarkLeaseChurn takes one host through repeated attach, poll,
+// release and maintenance cycles. The logical clock advances through
+// retention while heap samples retain the store and its cache.
+func BenchmarkLeaseChurn(b *testing.B) {
+	const cycles = 8192
+	for b.Loop() {
+		f := newFixture(b, mem.New())
+		f.network(api.CreateNetwork{Name: "bench"})
+		f.service("bench", "web", false)
+		h := f.host("h")
+		cache := NewLRU(4096)
+		times := make([]time.Duration, 0, cycles)
+		for j := 1; j <= cycles; j++ {
+			req := f.memberRequest("h", "bench", "web", "", false)
+			start := time.Now()
+			i, _, err := f.tryAttach(req)
+			if err != nil {
+				b.Fatal(err)
+			}
+			f.view(func(tx store.ReadTx) error {
+				u, err := HostState(tx, cache, h, 0)
+				if err != nil {
+					return err
+				}
+				if len(u.Networks) != 1 {
+					return errors.New("missing network")
+				}
+				if _, ok := u.Networks[0].Interface(i.ID); !ok {
+					return errors.New("new interface missing")
+				}
+				return nil
+			})
+			times = append(times, time.Since(start))
+			f.update(func(tx store.Tx) error { return f.p.Release(tx, f.now, h, []model.InterfaceID{i.ID}) })
+			f.now = f.now.Add(10 * time.Second)
+			f.update(func(tx store.Tx) error { _, err := f.p.Sweep(tx, f.now); return err })
+			if j == cycles/2 || j == cycles {
+				runtime.GC()
+				var m runtime.MemStats
+				runtime.ReadMemStats(&m)
+				b.ReportMetric(float64(m.HeapAlloc), fmt.Sprintf("B-live-%d", j))
+			}
+		}
+		slices.Sort(times)
+		b.ReportMetric(float64(times[len(times)/2].Nanoseconds()), "p50-ns")
+		b.ReportMetric(float64(times[len(times)*99/100].Nanoseconds()), "p99-ns")
+		runtime.KeepAlive(f)
+		runtime.KeepAlive(cache)
 	}
 }
