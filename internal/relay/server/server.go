@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -359,23 +360,50 @@ func (s *Server) closeAll() {
 // rest would send a fragment of it on.
 const oversized relaycore.Reason = "oversized"
 
+// Every blocking reader owns enough space to batch even at rest. Only
+// a full read grows it, and only a grown reader needs an idle deadline.
+const idleBatch = 2
+const batchHold = time.Second
+
+type packetBatch struct {
+	in, out   []ipv4.Message
+	decisions []relaycore.Decision
+}
+
+func (b *packetBatch) resize(n, size int) {
+	old := b.in
+	b.in = make([]ipv4.Message, n)
+	b.out = make([]ipv4.Message, n)
+	b.decisions = make([]relaycore.Decision, n)
+	for i := range b.in {
+		if i < len(old) {
+			b.in[i].Buffers = old[i].Buffers
+		} else {
+			b.in[i].Buffers = [][]byte{make([]byte, size)}
+		}
+		b.out[i].Buffers = make([][]byte, 1)
+	}
+}
+
 // serve reads one port in batches until its socket closes, and writes each
 // forward through the socket of the port the core names.
 func (s *Server) serve(k *sock) {
-	batch := max(s.cfg.Batch, 1)
-	rms := make([]ipv4.Message, batch)
-	for i := range rms {
-		rms[i].Buffers = [][]byte{make([]byte, s.cfg.MaxDatagram)}
-	}
-	type out struct {
-		from netip.AddrPort
-		msgs []ipv4.Message
-	}
-	var outs []out
-	decisions := make([]relaycore.Decision, batch)
+	limit := max(s.cfg.Batch, 1)
+	idle := min(limit, idleBatch)
+	var batch packetBatch
+	batch.resize(idle, s.cfg.MaxDatagram)
+	var deadline time.Time
 	for {
+		rms, decisions := batch.in, batch.decisions
 		n, err := k.pc.ReadBatch(rms, 0)
 		if err != nil {
+			if !deadline.IsZero() && errors.Is(err, os.ErrDeadlineExceeded) {
+				deadline = time.Time{}
+				if err = k.conn.SetReadDeadline(deadline); err == nil {
+					batch.resize(idle, s.cfg.MaxDatagram)
+					continue
+				}
+			}
 			s.lostReader(k, err)
 			return
 		}
@@ -395,20 +423,25 @@ func (s *Server) serve(k *sock) {
 			}
 		}
 		s.mu.Unlock()
-		outs = outs[:0]
+		out := batch.out[:0]
+		var from, to netip.AddrPort
+		var dst *net.UDPAddr
 		for i := range n {
 			d := decisions[i]
 			switch d.Verdict {
 			case relaycore.Forward:
-				j := len(outs) - 1
-				if j < 0 || outs[j].from != d.From {
-					outs = append(outs, out{from: d.From})
-					j++
+				if d.From != from || d.To != to {
+					if len(out) > 0 {
+						s.write(from, out)
+						out = out[:0]
+					}
+					from, to = d.From, d.To
+					dst = net.UDPAddrFromAddrPort(to)
 				}
-				outs[j].msgs = append(outs[j].msgs, ipv4.Message{
-					Buffers: [][]byte{rms[i].Buffers[0][:rms[i].N]},
-					Addr:    net.UDPAddrFromAddrPort(d.To),
-				})
+				msg := &batch.out[len(out)]
+				msg.Buffers[0] = rms[i].Buffers[0][:rms[i].N]
+				msg.Addr = dst
+				out = batch.out[:len(out)+1]
 			case relaycore.Register:
 				s.enqueue(d.Registration)
 			case relaycore.Acknowledge:
@@ -423,8 +456,21 @@ func (s *Server) serve(k *sock) {
 				}
 			}
 		}
-		for _, o := range outs {
-			s.write(o.from, o.msgs)
+		if len(out) > 0 {
+			s.write(from, out)
+		}
+		full := n == len(rms)
+		if full && n < limit {
+			batch.resize(min(2*n, limit), s.cfg.MaxDatagram)
+		}
+		// Refresh at most twice a second. A low trickle of registrations
+		// must not pin the buffers a previous burst needed.
+		if len(batch.in) > idle && (full || n > idle) && deadline.Sub(now) <= batchHold/2 {
+			deadline = now.Add(batchHold)
+			if err := k.conn.SetReadDeadline(deadline); err != nil {
+				s.lostReader(k, err)
+				return
+			}
 		}
 	}
 }

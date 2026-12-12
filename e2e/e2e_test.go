@@ -500,6 +500,91 @@ func TestTrafficFailsOverWhenItsRelayDies(t *testing.T) {
 	}
 }
 
+// The configured relay can remain healthy while both kernels have roamed
+// to the other one. Leave the server silent until the existing client's
+// echo gets through, so reverse traffic cannot repair a stuck endpoint.
+func TestRoamedConnectionFailsOver(t *testing.T) {
+	l := newLab(t, "e2eroam", fastClocks...)
+	ctx := context.Background()
+	preferred := must(l.AddRelay(ctx, "r1"))
+	alternate := must(l.AddRelay(ctx, "r2"))
+	h1 := must(l.AddHost(ctx, "h1"))
+	h2 := must(l.AddHost(ctx, "h2"))
+	svc := webDB(t, l, preferred, alternate)
+	db := must(h2.Attach(ctx, "db-1", "prod", "db"))
+	ln := must(lab.ServeEcho(db.Namespace, netip.AddrPortFrom(db.Addr6, 5432), "ok"))
+	defer ln.Close()
+	web := must(h1.Attach(ctx, "web-1", "prod", "web"))
+	address := netip.AddrPortFrom(svc.Addr6, 5432)
+	if _, err := lab.DialUntil(web.Namespace, address, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var c net.Conn
+	if err := lab.InNS(web.Namespace, func() error {
+		var err error
+		c, err = net.DialTimeout("tcp", address.String(), time.Second)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(c, greet[:]); err != nil || string(greet[:]) != "ok" {
+		t.Fatal(greet, err)
+	}
+	endpoint := func(ns string) (string, netip.AddrPort) {
+		t.Helper()
+		b, err := exec.Command("ip", "netns", "exec", ns, "wg", "show", "wirenet0", "endpoints").Output()
+		fields := strings.Fields(string(b))
+		if err != nil || len(fields) != 2 {
+			t.Fatalf("one peer in %s: %s %v", ns, b, err)
+		}
+		return fields[0], must(netip.ParseAddrPort(fields[1]))
+	}
+	key, current := endpoint(web.Namespace)
+	if current.Addr() == alternate.Addr {
+		preferred, alternate = alternate, preferred
+	}
+	if current.Addr() != preferred.Addr {
+		t.Fatalf("unexpected carrier %v", current)
+	}
+	// One edge on two fresh relays with identical port ranges. Both
+	// allocate the first two ports in the same direction order.
+	target := netip.AddrPortFrom(alternate.Addr, current.Port())
+	if err := lab.Exec(web.Namespace, "wg", "set", "wirenet0", "peer", key, "endpoint", target.String()); err != nil {
+		t.Fatal(err)
+	}
+	echo := func() {
+		t.Helper()
+		if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("hi")); err != nil {
+			t.Fatal(err)
+		}
+		var got [2]byte
+		if _, err := io.ReadFull(c, got[:]); err != nil || string(got[:]) != "hi" {
+			t.Fatalf("echo %q: %v", got, err)
+		}
+	}
+	echo()
+	for _, ns := range []string{web.Namespace, db.Namespace} {
+		if _, ep := endpoint(ns); ep.Addr() != alternate.Addr {
+			t.Fatalf("%s did not roam: %v", ns, ep)
+		}
+	}
+	alternate.Kill()
+	start := time.Now()
+	echo()
+	t.Logf("established connection recovered in %v", time.Since(start))
+	if _, ep := endpoint(web.Namespace); ep.Addr() != preferred.Addr {
+		t.Fatalf("still using %v", ep)
+	}
+}
+
 func TestANetworksEdgesSpreadOverItsRelays(t *testing.T) {
 	l := newLab(t, "e2en", fastClocks...)
 	ctx := context.Background()

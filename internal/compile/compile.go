@@ -160,6 +160,48 @@ func Pair(x, y model.InterfaceID) (model.InterfaceID, model.InterfaceID) {
 	return y, x
 }
 
+// Neighbors indexes the connected, agent-built interfaces a service
+// can peer with. Each result contains indices in original interface order
+// and may include the caller itself. A gateway can also originate traffic
+// for devices it fronts, so only those callers need a full policy scan.
+func (l Links) Neighbors(ifaces []store.Interface) func(store.Interface) []int {
+	adjacent := map[model.ServiceID][]model.ServiceID{}
+	for _, pair := range slices.SortedFunc(maps.Keys(l.adj), func(a, b [2]model.ServiceID) int {
+		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]))
+	}) {
+		x, y := pair[0], pair[1]
+		adjacent[x] = append(adjacent[x], y)
+		adjacent[y] = append(adjacent[y], x)
+	}
+	byService := map[model.ServiceID][]int{}
+	add := func(svc model.ServiceID, i int) {
+		for _, src := range adjacent[svc] {
+			ids := byService[src]
+			if len(ids) == 0 || ids[len(ids)-1] != i {
+				byService[src] = append(ids, i)
+			}
+		}
+	}
+	for i, y := range ifaces {
+		add(y.Service, i)
+		for _, d := range l.devices[y.ID] {
+			add(d.Service, i)
+		}
+	}
+	return func(x store.Interface) []int {
+		if len(l.devices[x.ID]) == 0 {
+			return byService[x.Service]
+		}
+		var ids []int
+		for i, y := range ifaces {
+			if l.Connects(x, y) {
+				ids = append(ids, i)
+			}
+		}
+		return ids
+	}
+}
+
 // Network compiles each host's state for the snapshot's network.
 func Network(s Snapshot) map[model.HostID]api.NetworkState {
 	services := map[model.ServiceID]store.Service{}
@@ -193,10 +235,11 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 		}
 		refs = append(refs, api.RelayRef{Relay: id, Probe: netip.AddrPortFrom(r.Addresses[0].Advertised, r.ProbePort)})
 	}
-	connected := slices.DeleteFunc(slices.Clone(s.Interfaces), func(i store.Interface) bool { return !Connected(i) })
+	connected := slices.DeleteFunc(slices.Clone(s.Interfaces), func(i store.Interface) bool { return !Connected(i) || !Built(i) })
+	neighbors := links.Neighbors(connected)
 	backends := map[model.ServiceID][]api.Backend{}
 	for _, i := range connected {
-		if i.State == api.Live && i.Kind != api.Device {
+		if i.State == api.Live {
 			backends[i.Service] = append(backends[i.Service], api.Backend{
 				Interface: i.ID, Addr6: i.Addr6, Addr4: i.Addr4, Name: memberName(i, services),
 			})
@@ -241,11 +284,12 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 			iface.DrainUntil = x.DrainUntil
 		}
 		if x.State == api.Live || !iface.DrainUntil.IsZero() {
-			for _, y := range connected {
+			for _, j := range neighbors(x) {
+				y := connected[j]
 				if y.State == api.Released && services[y.Service].Mode == api.Cutover {
 					continue
 				}
-				if y.ID == x.ID || y.Kind == api.Device || !links.Connects(x, y) {
+				if y.ID == x.ID {
 					continue
 				}
 				if p, ok := peer(x, y, links, edges, relays, s.Network.Relays); ok {

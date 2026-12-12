@@ -162,6 +162,8 @@ So a data packet never moves an endpoint. Only a registration does.
 
 Sending from the peer port is what makes the return path work without configuration: the receiver sees the packet arrive from exactly the port it addresses the sender at, so WireGuard's roaming keeps both sides pointing at the relay.
 
+**Idle readers reserve two full datagrams per direction.** A full batch doubles the receive width, up to 64 by default. A grown reader sets a one-second deadline. A batch larger than the idle width refreshes it at most twice per second. On timeout the reader releases its excess receive buffers, send descriptors and decisions, clears the deadline and resumes on the same socket. A trickle of registrations can therefore return to the idle footprint. The configured datagram limit and truncation check apply at every width.
+
 **Directed ports exist so that the relay never has to recognise a sender by address.** A host behind NAT has no outbound address the control plane can know in advance, and many have none that is even stable — a microVM substrate that reassigns a public address on each resume is common. Two interfaces can also share one NAT address, which an address-based scheme cannot disambiguate at all. Doubling the ports per edge buys exactness.
 
 **A direction's first packets race the relay's table, so the agent waits for the relay, and the relay holds what still arrives early.** The relay and the agents learn of a new edge from the same commit, and an attaching agent learns of it first, in the attach answer itself, while the relay waits on its poll. A relay binds a new edge's port only once it loads the table naming it, and the kernel drops anything sent to a port no socket holds: across 30 attaches at degree 20 in the lab, the relay's kernel counted 241 datagrams to ports it had yet to bind. A dropped handshake initiation costs WireGuard a 5-second retry, and in one end-to-end run in three a workload that dialed as soon as its attach returned first reached a remote peer after 5.27 seconds. So:
@@ -448,6 +450,12 @@ The runtime stops the workload and calls `detach` when requests finish or the de
 A namespace with an uncertain write must be observed before planning the next one. A failed observation retries with bounded backoff, including during teardown. Other namespaces continue independently.
 
 A flush and a restart sweep snapshot connected sockets with their kernel cookies, then read both conntrack families. They destroy sockets that match the selected original tuples before deleting the translations. A failed dump or destroy leaves the translations available for a retry. A deletion failure holds up address reuse. Every lease sweep records its heartbeat and checks the recovery hold in the same transaction, including later batches and serialization retries.
+
+**One compilation per cached network.** A reader uses a cached compilation only at its exact revision. A late reader may compile an older snapshot for its own reply. It cannot displace a newer cached revision of that network. The least recently used network leaves first. A zero capacity disables caching.
+
+The host poll gets membership and deltas from one read of the host generation in its snapshot. A parked relay poll reads the revision alone. On an update it reads the port table in the same transaction, and on timeout it reads the current table in a fresh snapshot. Both register their waiter before the read.
+
+The compiler and the edge allocator index peer candidates by service in interface ID order. A gateway fronting devices also checks its devices’ grants. A single attach scans only the new interface’s possible neighbors. A batch of completed drains only removes edges. It scans the edge set once per affected network, quarantines the ports and addresses and wakes the participating hosts and relays in the same commit.
 
 Steady-state traffic involves no lookup and no control-plane participation. A change to a service produces one update per host holding a policy-connected interface.
 

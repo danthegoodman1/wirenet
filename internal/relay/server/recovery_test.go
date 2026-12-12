@@ -3,14 +3,20 @@ package server
 import (
 	"context"
 	"errors"
-	"github.com/danthegoodman1/wirenet/internal/regproto"
+	"io"
+	"net/netip"
+	"os"
+	"slices"
+	"testing"
+	"time"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/rs/zerolog"
 	"golang.org/x/net/ipv4"
-	"net/netip"
-	"testing"
-	"time"
+	"golang.org/x/sys/unix"
+
+	"github.com/danthegoodman1/wirenet/internal/regproto"
 )
 
 type failingBatch struct{}
@@ -82,4 +88,43 @@ func TestProbeReaderReopensAfterClose(t *testing.T) {
 		}
 	}
 	t.Fatal("probe never resumed")
+}
+
+// Simulate the socket timeout to exercise the exact reader loop without
+// sleeping. A timeout must release the grown batch and keep serving.
+type burstReader struct {
+	failingBatch
+	widths []int
+}
+
+func (r *burstReader) ReadBatch(ms []ipv4.Message, _ int) (int, error) {
+	r.widths = append(r.widths, len(ms))
+	switch len(r.widths) {
+	case 4:
+		return 0, os.ErrDeadlineExceeded
+	case 5:
+		return 0, io.EOF
+	}
+	for i := range ms {
+		ms[i].Flags = unix.MSG_TRUNC
+	}
+	return len(ms), nil
+}
+
+func TestQuietReaderReleasesBurstBuffers(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Batch = 11
+	s, err := New(cfg, nil, t.TempDir(), NewMetrics(prometheus.NewRegistry(), 16), zerolog.Nop())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.disk.Close()
+	pc := &burstReader{}
+	s.serve(&sock{pc: pc, conn: udp(t)})
+	if want := []int{2, 4, 8, 11, 2}; !slices.Equal(pc.widths, want) {
+		t.Fatalf("batches %v, want %v", pc.widths, want)
+	}
+	if n := testutil.ToFloat64(s.m.dropped.WithLabelValues(string(oversized))); n != 14 {
+		t.Fatalf("truncated datagrams: %v", n)
+	}
 }

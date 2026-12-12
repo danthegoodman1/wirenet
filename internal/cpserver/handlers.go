@@ -595,30 +595,23 @@ func (s *Server) hostPoll(r *http.Request, p principal) (any, error) {
 	for {
 		w := s.hub.watchHost(p.host, nets)
 		var u api.StateUpdate
-		var gen uint64
 		err := s.view(r.Context(), "host_state", func(tx store.ReadTx) error {
-			var held []store.Network
 			var err error
-			gen, held, err = cp.HostGeneration(tx, p.host)
-			if err != nil {
-				return err
-			}
-			// A fresh slice: the hub holds the previous one.
-			nets = make([]model.NetworkID, 0, len(held))
-			for _, n := range held {
-				nets = append(nets, n.ID)
-			}
-			if gen > since {
-				u, err = cp.HostState(tx, s.cache, p.host, since)
-			}
+			u, err = cp.HostState(tx, s.cache, p.host, since)
 			return err
 		})
-		if err != nil || gen > since {
+		if err != nil || u.Generation > since {
 			s.hub.cancel(w)
 			if err == nil {
 				s.m.pushed.Inc()
 			}
 			return u, err
+		}
+		// Present came from the same snapshot as the generation.
+		// The hub still holds the previous slice.
+		nets = make([]model.NetworkID, len(u.Present))
+		for i, n := range u.Present {
+			nets[i] = n.Network
 		}
 		if !sameNets(w.nets, nets) {
 			// The host joined or left a network since the waiter was
@@ -662,7 +655,9 @@ func (s *Server) relayPoll(r *http.Request, p principal) (any, error) {
 				return err
 			}
 			fresh = rl.Revision > since
-			st, err = cp.RelayState(tx, p.relay)
+			if fresh {
+				st, err = cp.RelayTable(tx, rl)
+			}
 			return err
 		})
 		if err != nil || fresh {
@@ -673,7 +668,12 @@ func (s *Server) relayPoll(r *http.Request, p principal) (any, error) {
 		case <-w.ch:
 		case <-deadline.C:
 			s.hub.cancel(w)
-			return st, nil
+			err := s.view(r.Context(), "relay_state", func(tx store.ReadTx) error {
+				var err error
+				st, err = cp.RelayState(tx, p.relay)
+				return err
+			})
+			return st, err
 		case <-r.Context().Done():
 			s.hub.cancel(w)
 			return nil, r.Context().Err()

@@ -278,7 +278,7 @@ var Mutants = []Mutant{
 		Breaks: "an IPv4 address waits out its quarantine from its holder's drain, so a late drain never frees an address peers still route",
 		Edits: []Edit{
 			{cpPlane, "\t\ti.State, i.Ended = api.Released, now\n\t\tif _, err := p.end(tx, now, i, false); err != nil {", "\t\ti.State, i.Ended = api.Released, now\n\t\tif _, err := p.end(tx, now, i, true); err != nil {"},
-			{cpPlane, "\t\tif i.Addr4.IsValid() {\n\t\t\tif err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {\n\t\t\t\treturn 0, err\n\t\t\t}\n\t\t}\n", ""},
+			{cpPlane, "\t\tif i.Addr4.IsValid() {\n\t\t\tif err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n", ""},
 		},
 		Catch: []string{"cp"},
 	},
@@ -1091,7 +1091,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "service-scope-pairs-twice",
 		Breaks: "a wildcard rule's scope lists each pair within its service once",
-		Edits:  []Edit{{cpEdges, "case j == i || j < i && y.Service == s.service:", "case j == i:"}},
+		Edits:  []Edit{{cpEdges, "if j <= i && (s.service == \"\" || y.Service == s.service) {", "if j <= i && s.service == \"\" {"}},
 		Catch:  []string{"cp"},
 	},
 	{

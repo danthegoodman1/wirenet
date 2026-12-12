@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -1119,28 +1120,10 @@ func (p *Plane) sweep(tx store.Tx, now time.Time) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	for _, i := range draining {
-		i.Drained = true
-		if err := tx.PutInterface(i); err != nil {
-			return 0, err
-		}
-		if i.Addr4.IsValid() {
-			if err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {
-				return 0, err
-			}
-		}
-		n, err := tx.Network(i.Network)
-		if err != nil {
-			return 0, err
-		}
-		if _, err := p.reconcileEdges(tx, now, &n, edgeScope(i)); err != nil {
-			return 0, err
-		}
-		if err := bump(tx, now, &n, i.Host); err != nil {
-			return 0, err
-		}
-		changed++
+	if err := finishDrains(tx, now, draining); err != nil {
+		return 0, err
 	}
+	changed += len(draining)
 	if changed >= SweepBatch {
 		return changed, nil
 	}
@@ -1170,6 +1153,59 @@ func (p *Plane) sweep(tx store.Tx, now time.Time) (int, error) {
 		changed++
 	}
 	return changed, nil
+}
+
+// finishDrains can only remove edges. The interfaces already left service
+// membership, and a gateway already revoked its devices on release. Scan
+// each affected network's edges once, including dormant ones, and publish
+// the change to every affected host and relay in this same transaction.
+func finishDrains(tx store.Tx, now time.Time, draining []store.Interface) error {
+	if len(draining) == 0 {
+		return nil
+	}
+	ended := make(map[model.InterfaceID]bool, len(draining))
+	hosts := map[model.NetworkID][]model.HostID{}
+	for _, i := range draining {
+		i.Drained = true
+		if err := tx.PutInterface(i); err != nil {
+			return err
+		}
+		if i.Addr4.IsValid() {
+			if err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {
+				return err
+			}
+		}
+		ended[i.ID] = true
+		hosts[i.Network] = append(hosts[i.Network], i.Host)
+	}
+	var touched []model.RelayID
+	for _, id := range slices.Sorted(maps.Keys(hosts)) {
+		n, err := tx.Network(id)
+		if err != nil {
+			return err
+		}
+		edges, err := tx.Edges(id)
+		if err != nil {
+			return err
+		}
+		for _, e := range edges {
+			if !ended[e.A] && !ended[e.B] {
+				continue
+			}
+			if err := releasePorts(tx, e, now); err != nil {
+				return err
+			}
+			if err := tx.DeleteEdge(id, e.A, e.B); err != nil {
+				return err
+			}
+			touched = append(touched, relayIDs(e)...)
+		}
+		slices.Sort(hosts[id])
+		if err := bump(tx, now, &n, slices.Compact(hosts[id])...); err != nil {
+			return err
+		}
+	}
+	return bumpRelays(tx, touched)
 }
 
 // Boot runs when a control plane starts. Leases could not be renewed while
