@@ -504,7 +504,7 @@ func TestTrafficFailsOverWhenItsRelayDies(t *testing.T) {
 // to the other one. Leave the server silent until the existing client's
 // echo gets through, so reverse traffic cannot repair a stuck endpoint.
 func TestRoamedConnectionFailsOver(t *testing.T) {
-	l := newLab(t, "e2eroam", fastClocks...)
+	l := newLab(t, "e2ero", fastClocks...)
 	ctx := context.Background()
 	preferred := must(l.AddRelay(ctx, "r1"))
 	alternate := must(l.AddRelay(ctx, "r2"))
