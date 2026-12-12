@@ -136,8 +136,8 @@ func (t *tx) Expired(before time.Time, n int) ([]store.Interface, error) {
 	return all(t, rows, err, iface)
 }
 
-func (t *tx) Undrained(before time.Time, n int) ([]store.Interface, error) {
-	rows, err := t.q.ListUndrained(t.ctx, db.ListUndrainedParams{Before: before, Lim: limit(n)})
+func (t *tx) Undrained(before, now time.Time, n int) ([]store.Interface, error) {
+	rows, err := t.q.ListUndrained(t.ctx, db.ListUndrainedParams{Before: before, AsOf: now, Lim: limit(n)})
 	return all(t, rows, err, iface)
 }
 
@@ -295,8 +295,13 @@ func (t *tx) DeleteService(id model.ServiceID) error {
 }
 
 func (t *tx) PutInterface(i store.Interface) error {
+	var deadline *time.Time
+	if !i.DrainUntil.IsZero() {
+		deadline = &i.DrainUntil
+	}
 	return t.check(t.q.PutInterface(t.ctx, db.PutInterfaceParams{
-		ID: string(i.ID), Network: string(i.Network), Service: string(i.Service), Host: string(i.Host),
+		DrainUntil: deadline,
+		ID:         string(i.ID), Network: string(i.Network), Service: string(i.Service), Host: string(i.Host),
 		Kind: string(i.Kind), Gateway: string(i.Gateway), PublicKey: i.PublicKey[:],
 		Addr6: i.Addr6, Addr4: i.Addr4, ListenPort: int32(i.ListenPort), State: string(i.State),
 		Expires: i.Expires, Created: i.Created, Ended: i.Ended, Drained: i.Drained, Member: i.Member,
@@ -516,8 +521,13 @@ func iface(r db.Interface) (store.Interface, error) {
 	if err != nil {
 		return store.Interface{}, fmt.Errorf("interface %s public key: %w", r.ID, err)
 	}
+	var deadline time.Time
+	if r.DrainUntil != nil {
+		deadline = r.DrainUntil.UTC()
+	}
 	return store.Interface{
-		ID: model.InterfaceID(r.ID), Network: model.NetworkID(r.Network), Service: model.ServiceID(r.Service),
+		DrainUntil: deadline,
+		ID:         model.InterfaceID(r.ID), Network: model.NetworkID(r.Network), Service: model.ServiceID(r.Service),
 		Host: model.HostID(r.Host), Kind: api.Kind(r.Kind), Gateway: model.InterfaceID(r.Gateway),
 		PublicKey: model.Key(key), Addr6: r.Addr6, Addr4: r.Addr4, ListenPort: uint16(r.ListenPort),
 		State: api.LeaseState(r.State), Expires: r.Expires.UTC(), Created: r.Created.UTC(),

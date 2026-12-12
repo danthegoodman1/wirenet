@@ -104,7 +104,7 @@ Service and interface addresses come from one pool per family and are unique wit
 
 **A released address and its relay ports stay quarantined**, but for different reasons and on different clocks.
 
-An address does not need to outlast a partition. A peer that has yet to converge still holds the *old* key, and keys are not reused, so it cannot reach whoever holds the address next. The hazards are local to each host: installing a peer whose `AllowedIPs` contains an address silently moves that address away from the peer that held it, and conntrack entries translated to it outlive the peer entirely. Both are fixed by ordering — on every host, remove the old peer, flush its conntrack entries and destroy the sockets addressed to it before any new peer may claim the address — which leaves the address quarantine only needing to cover convergence once the holder drains. It runs from the drain, not the release: peers route the address until the drain, and a control plane that was down drains late, so a quarantine counted from the release could free an address its holder's peers still route. It is 2 minutes, after a 30-second grace period. An agent that learns of an address's new owner while it still holds the previous one as a peer waits for the holder to go before installing the new owner.
+An address does not need to outlast a partition. A peer that has yet to converge still holds the *old* key, and keys are not reused, so it cannot reach whoever holds the address next. The hazards are local to each host: installing a peer whose `AllowedIPs` contains an address silently moves that address away from the peer that held it, and conntrack entries translated to it outlive the peer entirely. Both are fixed by ordering — on every host, remove the old peer, destroy the sockets it carried and flush its conntrack entries before any new peer may claim the address — which leaves the address quarantine only needing to cover convergence once the holder drains. It runs from the drain, not the release: peers route the address until the drain, and a control plane that was down drains late, so a quarantine counted from the release could free an address its holder's peers still route. It is 2 minutes, after a 30-second grace period. An agent that learns of an address's new owner while it still holds the previous one as a peer waits for the holder to go before installing the new owner.
 
 Relay ports do need the long quarantine, 5 minutes, because a stale sender keeps sending to the old port whatever the control plane has done. That makes ports the scarcer pool; see [The relay](#the-relay).
 
@@ -113,6 +113,10 @@ A service address exists only in clients' namespaces as a translation target. It
 The underlay may be IPv4 or IPv6 independently of the overlay, so either overlay family runs over either underlay.
 
 ### The interface
+
+An attach succeeds only for a live binding of the requested workload, service, network, kind and member to the device key in the latest state the agent holds. A retry before the first poll can verify an adopted binding returns `unavailable`. A host update includes each local interface’s service name to support name and ID retries. This gives no additional dial rights.
+
+With DNS enabled, handover also waits for successful UDP and TCP listener setup for that interface and revision. The resolver retries failed setup while the attach waits, bounded by the agent's attach timeout from the start of listener setup. A failed new handover tears down its namespace and releases its lease. A failed retry preserves the existing workload. With DNS disabled the answer carries no resolver address.
 
 The host agent builds the whole data plane for a workload before the workload exists, then hands over a finished namespace:
 
@@ -132,6 +136,8 @@ Creating into the namespace rather than creating and then moving is worth 6.3× 
 The namespace is the unit of isolation, so the model applies wherever a workload can be put in one: a container, a VM, or a bare process under `ip netns exec`. For a microVM or VM behind a TAP, the interface address belongs to the **guest**, not to the namespace — addressing the namespace instead would capture the guest's own packets — so the namespace routes between the TAP and the WireGuard device rather than terminating the address.
 
 ### The relay
+
+A failed receive retires only the reader’s own socket. The binder retries a still-desired port on its next retry tick. Probe reads have the same recovery interval. Forwarded bytes count only the messages sent.
 
 A relay forwards outer UDP packets. **One port per directed policy edge**, on every relay in the network's set, so the port a packet arrives on names its sender. Each direction learns one endpoint from the packets arriving on its own port:
 
@@ -156,6 +162,8 @@ So a data packet never moves an endpoint. Only a registration does.
 
 Sending from the peer port is what makes the return path work without configuration: the receiver sees the packet arrive from exactly the port it addresses the sender at, so WireGuard's roaming keeps both sides pointing at the relay.
 
+**Idle readers reserve two full datagrams per direction.** A full batch doubles the receive width, up to 64 by default. A grown reader sets a one-second deadline. A batch larger than the idle width refreshes it at most twice per second. On timeout the reader releases its excess receive buffers, send descriptors and decisions, clears the deadline and resumes on the same socket. A trickle of registrations can therefore return to the idle footprint. The configured datagram limit and truncation check apply at every width.
+
 **Directed ports exist so that the relay never has to recognise a sender by address.** A host behind NAT has no outbound address the control plane can know in advance, and many have none that is even stable — a microVM substrate that reassigns a public address on each resume is common. Two interfaces can also share one NAT address, which an address-based scheme cannot disambiguate at all. Doubling the ports per edge buys exactness.
 
 **A direction's first packets race the relay's table, so the agent waits for the relay, and the relay holds what still arrives early.** The relay and the agents learn of a new edge from the same commit, and an attaching agent learns of it first, in the attach answer itself, while the relay waits on its poll. A relay binds a new edge's port only once it loads the table naming it, and the kernel drops anything sent to a port no socket holds: across 30 attaches at degree 20 in the lab, the relay's kernel counted 241 datagrams to ports it had yet to bind. A dropped handshake initiation costs WireGuard a 5-second retry, and in one end-to-end run in three a workload that dialed as soon as its attach returned first reached a remote peer after 5.27 seconds. So:
@@ -171,7 +179,7 @@ Consequences:
 - **No crypto, no conntrack, no per-flow state.** One table lookup, one endpoint record, and a send. Reads and writes must be batched through `recvmmsg`/`sendmmsg`: a per-packet syscall loop overflows its receive queue and carries less traffic than a terminating gateway, which removes the reason to relay at all.
 - **An endpoint change is admitted only by an authenticated registration datagram.** The agent sends one to every relay in the network's set, carrying a monotonic counter and a MAC over it *plus the relay's advertised address and port*, which name the direction. Three properties the design depends on:
   - **The key is derived per relay**, from the direction's secret and that relay's identity, and each relay receives only its own. A single shared secret would let a compromised relay compute valid registrations for its peers by naming their address in the MAC. The control plane mints a secret per direction when it creates an edge, pushes each relay its derived key in the port table, and gives the sending interface's agent the secret, from which it derives every relay's key.
-  - **The counter survives restarts at both ends.** The relay persists the highest counter it has accepted per direction; the agent's counter is its clock in milliseconds, kept rising within a run. Otherwise a relay restart reopens replay, and an agent restart locks the agent out of its own direction.
+  - **The counter survives restarts at both ends.** The relay persists the highest counter it has accepted per direction; the agent durably reserves a block of 65,536 counters before sending from it and skips the whole block on restart. Its clock in milliseconds remains a floor for upgrades. A reservation write failure stops dispatch. Otherwise a relay restart reopens replay, and an agent restart locks the agent out of its own direction.
   - **It is sent on change, not only on a timer.** The periodic interval is 25 seconds, under common NAT UDP timeouts and the figure `wg(8)` recommends for keepalive, because on the relay path this datagram is the only thing holding the NAT mapping open. A periodic send alone would leave recovery waiting up to that long after a resume or an address change, so the agent also sends at once when an underlay address changes, at most once a second; a change inside that second sends when it ends, so the address the host settles on registers. An IPv4 registration carries a zero UDP checksum, which IPv4 allows (RFC 768), since the agent cannot know which source address the kernel will pick after a change. The steady cost is edges × relays ÷ interval.
 
   The datagram is 32 bytes:
@@ -218,6 +226,8 @@ Edge ports are allocated on **every** relay in a network's set up front, because
 A race costs at most one WireGuard handshake retry, 5 seconds. Where every send of a withdrawal is lost, or the agent restarts before withdrawing, including a restart that spans the dormancy, after which no desired state names the peer's secret, the relay keeps the endpoint, and the returning sender's first initiation can reach the device before its peer does. An installed relay peer whose secret or relay ports change claims at once, as when its edge was made anew on its old ports while the agent was cut off. Nothing waits on a withdrawal, so none can stall a namespace. An edge dormant for a port quarantine is deleted, and its ports are free at once, since nothing has sent to them meanwhile.
 
 ### Paths
+
+A network without relays supports co-located pairs. A transaction that would require a new cross-host edge in it fails with a conflict. Old remote edges without usable ports supply no peer. A change in relay health schedules an observation of affected devices, including those whose preferred path stays the same. A healthy roam stays put. A roam to a failed path moves to a survivor when one exists.
 
 An interface reaches a peer by one of three paths, chosen by setting the peer's endpoint. Keys, addresses, and policy are identical in all three, so the path is an optimization rather than a mode.
 
@@ -276,18 +286,23 @@ table inet wirenet {
 
 The slot count is fixed for the life of the service, which is what makes a backend change cheap:
 
-- **A backend is one interface**, one attached workload. A single-instance service owns every slot; five replicas own a fifth each, wherever they run. A backend's weight is how many slots it holds.
+- **A backend is one interface**, one attached workload. A single-instance service owns every slot. Five replicas each expect about a fifth, wherever they run. A backend's weight is how many slots it holds.
 - **The declaration uses `typeof` on both sides.** `typeof <key expression> : ip daddr` is the form nftables accepts. Naming a value type (`: ipv4_addr`) or an unqualified `type integer` key are both rejected, the second with advice to use `typeof`. The agent builds the same map for IPv6 with an `ip6 daddr` value, and the kernel tests translate by traffic in both families.
 - **An IPv4-capable service has one map per family.** A map's values are all one family, so the agent installs an IPv6 map and an IPv4 map, and both assign each slot to the same backend. A backend's weight is then the same whichever family a client dials, and one transaction changes both maps.
 - **The map always holds every slot**, and a change replaces only the entries whose backend moved. `delete element` and `add element` in one nftables batch apply atomically. A slot with no entry leaves the packet addressed to the service address, which goes nowhere, so a partially filled map is never written.
-- **Removing a backend disturbs only its own slots**, because the slot table is the indirection layer.
+- **Every eligible backend gets at least one slot.** Each slot first picks its highest rendezvous score, with ties broken by interface ID. If that leaves any backend out, visit the omitted IDs in ascending order. Give each one the slot it scores highest on among the largest remaining owners, breaking ties by lowest slot number. Until all are covered, a largest owner has at least two slots. This costs exactly one change per omission. It also applies while a client is waiting for some peers to become ready.
+- **Movement depends on coverage.** Without repairs, a removal moves only its own slots and an addition takes only the slots it wins. Otherwise the change count is bounded by the original rendezvous changes plus the omissions before and after the change, capped at 1,024. Existing connections keep their conntrack choice.
 - **A service with no backends rejects** rather than blackholing: the agent installs a reject rule for the service address instead of a translation, so a client fails fast rather than hanging.
 - **So does every service the namespace has known that policy now keeps it from.** A rejected connection leaves conntrack nothing. One sent untranslated, as to a service the namespace has no rule for, leaves an unreplied entry for 120 seconds, and NAT runs once per entry (`nf_nat_inet_fn`, `net/netfilter/nf_nat_core.c`), so a later connection whose tuple lands on it misses the service's translation once policy restores it, and the reject refuses it. A deny drops the service from the host's state if no interface there still reaches it, while the workload keeps the address it learned, so each host's state also lists the addresses of the network's services none of its interfaces reaches, and every namespace rejects those along with the host's other services. The list changes only as services come and go, and survives an agent restart. The reject lists are a set per family, so every packet meets at most four reject rules in each chain it passes however many services the network holds. Before this, 4–8 of 30 sandboxes took 0.15–1.0s to reach db again in 4 of 10 lab runs of a lifted deny, refused on the tuples their own denied connections had left; deleting those entries once the service translated still left 0.13s, the time 623 deletions took, in 6 of 45 runs. With the reject, none of 40 runs took over 17.3ms.
-- **The ceiling is the slot count**, which you pick. 1024 is past any real replica count, and a map that size is trivial for the kernel.
+- **A service admits at most 1,024 live backends**, counting workloads and gateways. Development machines and draining interfaces do not count. Growth beyond the limit fails with `exhausted` in the attach transaction. A member can still be replaced. Existing oversized services retain the old rendezvous assignment in views above the limit and regain full coverage as they shrink.
+
+On the `ids` fixture in `TestCoverageAndMovement`, 200, 512 and 1,024 live backends needed 2, 76 and 391 changes from rendezvous to cover everyone. A floor/ceiling split would need at least 174, 292 and 391. Coverage keeps more winners for services below capacity.
+
+`BenchmarkSlotRewrite` alternated removing and adding the last ID in a fresh Linux namespace over a persistent netlink socket. Each measurement covers only applying the precomputed dual-stack transaction. The median mean of three runs of 100 successful updates each was 640 µs for 2 backends (491 changes per family), 23 µs for 200 (2 changes), 65 µs for 512 (23) and 22 µs for 1,024 (1). These are single-namespace costs for those IDs on a 24-thread Intel Core Ultra 9 285, Linux 7.0.0-38-generic, Go 1.27.3, GOMAXPROCS 3. Full fleet convergence includes planning, scheduling and peer changes.
 
 A namespace holding a forwarding workload, such as a microVM behind a TAP, gets the same rules in the `prerouting` hook.
 
-- **Selection is per connection.** Conntrack pins the first packet's choice for the life of the flow, for TCP and UDP alike. `numgen random` draws each connection's slot independently (`nft_ng_random_gen`, `net/netfilter/nft_numgen.c`), so a backend's share converges on its slot count, and it has no affinity to disturb. `numgen inc` reads as round-robin but concentrates load: each rule owns its counter and starts it at slot 0 (`nft_ng_inc_init`), so every client namespace begins on the same backend, and short-lived clients that open a few connections never leave it. On nftables 1.0.9 and Linux 6.10, twenty fresh namespaces opening one connection each all reached one backend under `inc` and split 8 and 12 under `random`. A map declared `typeof jhash ip saddr mod 1024 : ip daddr` keys selection to the client instead, which preserves affinity across reconnects and, because the slot table absorbs the change, moves only a departing backend's share — consistent-hash behavior, but only in the `jhash` form. Affinity holds within one family, since a client's IPv4 and IPv6 addresses hash to different slots. `numgen random` is the default because `nft list` segfaults while printing a `jhash`-keyed map on nftables 1.0.9: the ruleset works and the inspection tool crashes.
+- **Selection is per connection.** Conntrack pins the first packet's choice for the life of the flow, for TCP and UDP alike. `numgen random` draws each connection's slot independently (`nft_ng_random_gen`, `net/netfilter/nft_numgen.c`), so a backend's share converges on its slot count, and it has no affinity to disturb. `numgen inc` reads as round-robin but concentrates load: each rule owns its counter and starts it at slot 0 (`nft_ng_inc_init`), so every client namespace begins on the same backend, and short-lived clients that open a few connections never leave it. On nftables 1.0.9 and Linux 6.10, twenty fresh namespaces opening one connection each all reached one backend under `inc` and split 8 and 12 under `random`. A map declared `typeof jhash ip saddr mod 1024 : ip daddr` keys selection to the client instead, which preserves affinity across reconnects with changes bounded by the same slot movement rule. Affinity holds within one family, since a client's IPv4 and IPv6 addresses hash to different slots. `numgen random` is the default because `nft list` segfaults while printing a `jhash`-keyed map on nftables 1.0.9: the ruleset works and the inspection tool crashes.
 - **Replies need no reverse lookup.** Conntrack untranslates them, so the application sees responses from the service address it dialed.
 - **The server never learns the service address.** It replies from its own interface address, which is also its identity to the policy engine. Incoming and outgoing identity are the same thing.
 - **Names resolve to service addresses** through the stub resolver on loopback, answered from pushed state. It answers AAAA for every service and A only where both the client's service and the target have IPv4, so no client receives an address it cannot reach. Because the agent serves it, an agent restart would interrupt name resolution for every workload on the host: persisting the resolver's state alone cannot help, since the listening sockets close with the process. The agent keeps each namespace's listening descriptors in systemd's descriptor store instead (`FDSTORE=1`), and takes them back from `LISTEN_FDS` when it starts, so a query sent while it restarts waits in the socket buffer. Each namespace forwards at most 64 UDP queries to the upstream at once, off the loop that answers local names, and holds at most 16 TCP connections; past either, a query or connection is dropped and its client retries.
@@ -428,6 +443,20 @@ Each scoped principal gets a token bucket for its writes and a cap on its calls 
 
 ### Convergence
 
+**Planned removal has two calls.** The runtime first asks the local agent to `quiesce` a workload. The control plane releases the lease and member name, removes the backend from selection, and persists one absolute deadline for both ends. The call acknowledges that transaction. The usual poll latency still applies. Retries return the same deadline. Clocks on participating hosts must agree to the precision needed for the grace interval. The workload stays running and the namespace stays attached. The serving device keeps existing peers and relay registrations but admits no new flows. A restart reads the same deadline. Revocation takes precedence and a cutover service drains immediately.
+
+The runtime stops the workload and calls `detach` when requests finish or the deadline arrives. Detach alone remains immediate and works during an outage. Quiesce needs the control plane and applies only to workloads. It provides no fleet-wide acknowledgment or single-writer guarantee. Deploy the control plane and both agents before relying on quiesce. Migration 0008 adds a nullable deadline so ordinary releases and prior rows retain their original behavior.
+
+A namespace with an uncertain write must be observed before planning the next one. A failed observation retries with bounded backoff, including during teardown. Other namespaces continue independently.
+
+A flush and a restart sweep snapshot connected sockets with their kernel cookies, then read both conntrack families. They destroy sockets that match the selected original tuples before deleting the translations. A failed dump or destroy leaves the translations available for a retry. A deletion failure holds up address reuse. Every lease sweep records its heartbeat and checks the recovery hold in the same transaction, including later batches and serialization retries.
+
+**One compilation per cached network.** A reader uses a cached compilation only at its exact revision. A late reader may compile an older snapshot for its own reply. It cannot displace a newer cached revision of that network. The least recently used network leaves first. A zero capacity disables caching.
+
+The host poll gets membership and deltas from one read of the host generation in its snapshot. A parked relay poll reads the revision alone. On an update it reads the port table in the same transaction, and on timeout it reads the current table in a fresh snapshot. Both register their waiter before the read.
+
+The compiler and the edge allocator index peer candidates by service in interface ID order. A gateway fronting devices also checks its devices’ grants. A single attach scans only the new interface’s possible neighbors. A batch of completed drains only removes edges. It scans the edge set once per affected network, quarantines the ports and addresses and wakes the participating hosts and relays in the same commit.
+
 Steady-state traffic involves no lookup and no control-plane participation. A change to a service produces one update per host holding a policy-connected interface.
 
 **The control plane pushes to hosts, not to namespaces.** One message per host carries the deltas for every namespace on it, and the agent applies them as a batch of netlink operations. The push is an HTTP long poll on the host's generation, answered with every network whose state changed since the generation the agent holds; a commit wakes the polls it concerns, and replicas sharing one Postgres wake each other through `LISTEN`/`NOTIFY`. Fan-out therefore scales with the fleet rather than with the network:
@@ -518,6 +547,66 @@ Every namespace clamps TCP MSS, and ICMP and ICMPv6 `Packet Too Big` are permitt
 No connection migrates. A workload that moves breaks its established connections and clients reconnect. The relay does not replay bytes.
 
 ## Measured
+
+### Review measurements
+
+Compared [7ec2981](https://github.com/danthegoodman1/wirenet/commit/7ec2981fd1b5f0bf15940b8e12d289a985849106) with the review stack through [14b3956](https://github.com/danthegoodman1/wirenet/commit/14b3956327365596e29f5b57f006b0c5f150dbd2). Both trees ran the same prebuilt benchmark harnesses from this PR. The baseline used the same `testing.TB` signatures on three relay test helpers for the registration benchmark. All local measurements here used a 24-thread Intel Core Ultra 9 285, Linux 7.0.0-38-generic, Go 1.27.3 and GOMAXPROCS 3. Only one measurement job ran at a time. Values are medians of three run means unless otherwise specified.
+
+#### Control-plane costs
+
+| Operation | Main | Stack | Allocated bytes per operation, main → stack |
+| --- | ---: | ---: | ---: |
+| Sparse rule, memory | 87.71 ms | 0.240 ms | 262,854,220 → 689,713 |
+| Sparse rule, PostgreSQL | 92.35 ms | 0.712 ms | 263,225,542 → 1,093,681 |
+| 64 drains, memory | 2.07 ms | 0.042 ms | 6,232,659 → 84,136 |
+| 64 drains, PostgreSQL | 13.19 ms | 1.76 ms | 10,524,222 → 219,725 |
+| Cold compile, memory | 8.21 ms | 5.45 ms | 10,318,060 → 10,972,452 |
+| Degree-20 attach, memory | 2.22 ms | 2.29 ms | 3,504,378 → 3,188,224 |
+
+`BenchmarkSparseRule` uses a gateway, a development machine and 383 workloads on one host. Only eight web interfaces and eight database interfaces are named by the new rule. The gateway made the previous implementation materialize every pair, even on this one host. `BenchmarkDrainBatch` completes 64 drains on one network. Each rule or drain iteration checks the operation and rolls the transaction back to the same input. Five iterations per rule run and ten per drain run. PostgreSQL 18 ran locally in an isolated container limited to two CPUs, accessed by Unix socket.
+
+`BenchmarkColdCompile` checks all 8,000 directed peer records per compilation over 220 interfaces and two relays, 20 iterations per run. Compilation got faster while allocating about 6% more per cold build. The degree-20 `BenchmarkAttach` uses that same network. Three short runs of 20 operations measured 2.23 ms on main and 2.36 ms on the stack. The table uses a longer check with five interleaved runs of 200 successful operations per version. Run means overlapped (1.99–2.42 ms on main, 1.90–2.29 ms on the stack). The stack’s median was 3% slower with 9% less allocation. Attach measures the transaction through the deliberate rollback. It excludes device creation and the first connection.
+
+`BenchmarkCacheChurn` pushes 8,192 revisions of one network with 32 peers each through a cache of capacity 4,096. After a forced GC the median live heap increase fell from 28,836,368 to 7,920 bytes. The exact number of retrievable revisions fell from 4,096 to one. Total allocation across all revisions increased from 58.2 to 60.7 MB. These measurements isolate cache retention, excluding store history and concurrent readers that still reference older snapshots.
+
+A separate `BenchmarkLeaseChurn` run advanced the memory store’s clock by ten seconds per attach, host poll, release and sweep cycle. All 8,192 cycles returned the attached interface. After GC, process live heap at 4,096 and 8,192 cycles measured 91.50 and 92.05 MB on main, 260,488 and 260,616 bytes on the stack. The timed attach and poll portion excludes request and key generation. Its p50 rose from 59.6 to 66.4 µs while p99 fell from 283 to 246 µs. Total run time rose from 1.59 to 1.70 seconds. This one-host fixture exceeds both the ten-minute retention window and the revision capacity of the old cache.
+
+#### Relay costs
+
+| Reader workload | Main | Stack |
+| --- | ---: | ---: |
+| Receive payload storage at rest, per port | 578,048 B | 18,064 B |
+| Live Go heap per idle port, 16 ports | 636,444 B | 21,216 B |
+| Live Go heap per idle port, 128 ports | 636,014 B | 20,905 B |
+| Resident set increase per idle port, 16 ports | 24,320 B | 9,472 B |
+| Resident set increase per idle port, 128 ports | 20,800 B | 4,224 B |
+| 32-packet burst, 1,400 bytes | 2,159 ns/packet | 1,072 ns/packet |
+| 8,192 packets, 1,400 bytes | 127.7 ns/packet | 67.9 ns/packet |
+| 8,192 packets, 9,032 bytes | 125.7 ns/packet | 64.2 ns/packet |
+
+`BenchmarkReader` supplies synthetic reads and checks every write count and packet length. It includes initialization and packet decisions, excludes syscalls and payload copying, and ran for 150 ms per sample. Both long cases reached a batch width of 64. The idle width fell to two, preserving room for full-size datagrams.
+
+`BenchmarkIdleReaders` opened real loopback UDP sockets and waited for every goroutine to enter its first batch read. Each sample subtracted the pre-open process baseline after forcing GC and returning unused memory to the OS before both readings. Live Go heap comes from `runtime.MemStats.HeapAlloc`, resident pages from `/proc/self/statm`. A reserved buffer can have untouched pages. The process-wide resident deltas vary with allocation history and exclude kernel socket memory.
+
+`BenchmarkRegistrationBurst` sends 16 successive claims over UDP loopback to one port with test pacing disabled. It checks every acknowledgment, including the counter and source port, through the normal durable commit path. All 4,800 acknowledgments per version arrived. Across three runs of 100 bursts, the median run mean was 153 µs on main and 155 µs on the stack.
+
+#### Namespace lab
+
+The `paths` plan ran once per checkout in isolated Linux namespaces with the memory store, a 1,380-byte MTU, one-second windows and four parallel streams. Each path reached the server. The relay’s forwarded byte counter also had to cover the many-stream delivery. The gateway ran on the same middle node. All nodes share one kernel, so CPU includes both ends and background work on the host.
+
+| Path | One stream, Gbit/s | Four streams, Gbit/s | Four-stream retransmits | Gbit per busy CPU-second |
+| --- | ---: | ---: | ---: | ---: |
+| Plain TCP | 35.98 → 29.66 | 139.32 → 136.41 | 0 → 0 | 21.81 → 21.74 |
+| Ciphertext relay | 3.27 → 3.52 | 3.23 → 3.69 | 222 → 208 | 0.60 → 0.66 |
+| Terminating gateway | 5.11 → 5.15 | 5.29 → 5.16 | 160 → 96 | 0.55 → 0.53 |
+
+One-byte relay round trips had idle p50/p99 of 43/184 µs on main and 48/223 µs on the stack. Under load the same percentiles went from 7.1/8.9 to 5.5/7.6 ms. The short windows and variation in the controls limit these results to a local regression check. The EC2 figures below are unchanged.
+
+The `attach` plan reached a remote peer in all 20 measured rounds at degree 20 after one warmup. Time from request to first connection went from 18.4 to 17.9 ms at p50 and from 49.1 to 48.5 ms at maximum. The `converge` plan ran 30 clients over three hosts under four churn workers per host. All 30 settled in each change. Background churn completed 379 attach/detach pairs on main and 394 on the stack with zero failures. Cold replacement p99 went from 11.9 to 19.5 ms, warm removal from 10.7 to 9.7 ms. The 10 ms client sampling interval limits interpretation of differences this small. Both builds were within the local checks for the 100 ms attach and 250 ms convergence targets.
+
+The [CI failover run](https://github.com/danthegoodman1/wirenet/actions/runs/48989017286/job/150678996768) on an Ubuntu GitHub runner re-established traffic in 702 ms for a fresh connection and echoed on an existing roamed connection in 823 ms after the alternate relay died. A local replay measured 1,052 ms and 818 ms respectively. The local fresh-dial sample exceeded the one-second target even though the end-to-end test allows three seconds. It measures successive attempts with a 300 ms timeout and a 50 ms pause (`e2e.timeToReach`). These are individual observations. The roamed case moves one sender to the alternate relay, verifies both actual endpoints, kills that relay and sends on the established connection while the server waits for a request.
+
+### Host operations
 
 Four substrates, because anything bound by an RCU grace period is sensitive to the kernel and the hypervisor, and the difference is large enough to matter: a KVM guest on kernel 6.8, a microVM on kernel 6.18, and an EC2 c6i.xlarge (Nitro, Ice Lake) on Ubuntu's AWS kernel 7.0, all 4 vCPU; and a bare-metal desktop, an Intel Core Ultra 9 285 with 24 threads on Linux 7.0, which is no hypervisor and six times the cores. Every call is checked and every step asserts its post-condition; `cmd/hostbench` reproduces this table.
 

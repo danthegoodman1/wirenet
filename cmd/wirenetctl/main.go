@@ -19,6 +19,7 @@
 //	wirenetctl relay list | delete RELAY
 //	wirenetctl device create NET SVC --gateway IFACE [--ttl 24h] [--out FILE]
 //	wirenetctl attach NAME NET SVC [--member M [--replace]]   (local agent)
+//	wirenetctl quiesce IFACE            (local agent)
 //	wirenetctl detach IFACE             (local agent)
 //	wirenetctl interfaces | status      (local agent)
 //
@@ -72,7 +73,7 @@ func main() {
 }
 
 func usage() error {
-	return errors.New("usage: wirenetctl network|quota|service|rule|policy|interface|host|admin|relay|attach|detach|interfaces|status ...; see the package documentation")
+	return errors.New("usage: wirenetctl network|quota|service|rule|policy|interface|host|admin|relay|attach|quiesce|detach|interfaces|status ...; see the package documentation")
 }
 
 func run(args []string) error {
@@ -82,7 +83,7 @@ func run(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	switch args[0] {
-	case "attach", "detach", "interfaces", "status":
+	case "attach", "quiesce", "detach", "interfaces", "status":
 		return local(ctx, args)
 	}
 	if len(args) < 2 {
@@ -342,10 +343,13 @@ func local(ctx context.Context, args []string) error {
 		return show(c.Attach(ctx, api.LocalAttach{
 			Name: a[0], Network: a[1], Service: a[2], Kind: api.Kind(*kind), Member: *member, Replace: *replace,
 		}))
-	case "detach":
+	case "detach", "quiesce":
 		a, err := parse(fs, args[1:], 1)
 		if err != nil {
 			return err
+		}
+		if args[0] == "quiesce" {
+			return show(c.Quiesce(ctx, model.InterfaceID(a[0])))
 		}
 		return show(c.Detach(ctx, model.InterfaceID(a[0])))
 	case "interfaces":

@@ -119,14 +119,13 @@ func (c *cpNode) start() {
 		if !c.up || c.inc != inc {
 			return
 		}
-		c.update(func(tx store.Tx) error { _, err := c.plane.Heartbeat(tx, c.w.now()); return err })
 		for {
-			var n int
+			var result cp.SweepResult
 			if _, err := c.update(func(tx store.Tx) error {
 				var err error
-				n, err = c.plane.Sweep(tx, c.w.now())
+				result, err = c.plane.Sweep(tx, c.w.now())
 				return err
-			}); err != nil || n < cp.SweepBatch {
+			}); err != nil || result.Changed < cp.SweepBatch {
 				break
 			}
 		}

@@ -761,3 +761,16 @@ Status ledger:
 | Complete | Gate | High-effort `/code-review`, findings fixed or recorded | Three rounds; every finding fixed except two recorded in SPEC.md "Credentials": a bad token's indexed store read, and a creation's inability to unset a defaulted bound. |
 | Complete | Gate | Codex CLI review after the code review, findings fixed or recorded | `codex review --uncommitted`: no actionable findings. A security pass found three: polls of a lost network (fixed), the interface-identifier conflict (recorded in SPEC.md), an extra edge read on bounded replacements (fixed). A pass over those fixes found two: the attach answer after a rescope and a late attach answer's merge (both fixed). A third pass found none. |
 | Complete | Gate | The EC2 fleet destroyed after its runs | `terraform destroy`: 20 resources destroyed, state empty; no wirenet instance, key pair, placement group or VPC left in us-east-1. |
+
+## Phase 15 — Review follow-up
+
+The scope, gates and evidence live in [REVIEW_PLAN.md](REVIEW_PLAN.md). Keep the original build history above as a record of the results at the time.
+
+| Status | Type | Item | Evidence / Gap |
+| --- | --- | --- | --- |
+| Complete | Work | 15A · Recovery after partial failure | Review phases 1–3 record the read retry, interrupted socket cleanup and lease recovery regressions. |
+| Complete | Work | 15B · Attach handover | Review phase 4 records binding validation and per-interface DNS results. |
+| Complete | Work | 15C · Paths and relay availability | Review phases 5 and 7 record admission, endpoint recovery, counter reservations and reader supervision. |
+| Complete | Work | 15D · Planned removal | Review phase 8 records the quiesce API and dual-stack echo checks. |
+| Complete | Work | 15E · Service slot coverage | Review phase 9 records the capacity test, independent simulator check and Linux rewrite measurements. |
+| Complete | Work | 15F · Churn and relay memory | [Review measurements](SPEC.md#review-measurements) cover memory and PostgreSQL, 8,192 lease cycles, real UDP readers and local traffic. Review phases 6 and 7 record the trade-offs. |

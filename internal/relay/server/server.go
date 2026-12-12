@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"syscall"
 	"time"
@@ -83,10 +84,11 @@ type Server struct {
 	// starts, only the committer uses it.
 	durable uint64
 
-	regs     chan relaycore.Registration
-	snapshot chan struct{}
-	rebind   chan struct{}
-	ready    chan struct{}
+	regs       chan relaycore.Registration
+	snapshot   chan struct{}
+	rebind     chan struct{}
+	readerLost chan struct{}
+	ready      chan struct{}
 }
 
 type sock struct {
@@ -112,12 +114,13 @@ func New(cfg Config, cp ControlPlane, dir string, m *Metrics, log zerolog.Logger
 	t.Restore(st, regs)
 	s := &Server{
 		cfg: cfg, cp: cp, disk: disk, log: log, m: m, table: t, waiting: map[uint64][]byte{},
-		socks:    map[netip.AddrPort]*sock{},
-		durable:  st.Generation,
-		regs:     make(chan relaycore.Registration, 4096),
-		snapshot: make(chan struct{}, 1),
-		rebind:   make(chan struct{}, 1),
-		ready:    make(chan struct{}),
+		socks:      map[netip.AddrPort]*sock{},
+		durable:    st.Generation,
+		regs:       make(chan relaycore.Registration, 4096),
+		snapshot:   make(chan struct{}, 1),
+		rebind:     make(chan struct{}, 1),
+		readerLost: make(chan struct{}, 1),
+		ready:      make(chan struct{}),
 	}
 	m.attach(s)
 	log.Info().Uint64("generation", st.Generation).Int("ports", len(st.Ports)).Int("logged", len(regs)).Msg("relay state restored")
@@ -144,8 +147,7 @@ func (s *Server) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("probe port: %w", err)
 		}
-		go s.answerProbes(probe)
-		defer probe.conn.Close()
+		wg.Go(func() { s.serveProbes(ctx, probe) })
 	}
 	// The restored table is the state file from here on.
 	notify(s.snapshot)
@@ -244,6 +246,10 @@ func (s *Server) binder(ctx context.Context, failed bool) {
 		case <-ctx.Done():
 			return
 		case <-s.rebind:
+		case <-s.readerLost:
+			// Avoid a hot rebind loop on persistent receive errors.
+			failed = true
+			continue
 		case <-retry.C:
 			if !failed {
 				continue
@@ -354,23 +360,51 @@ func (s *Server) closeAll() {
 // rest would send a fragment of it on.
 const oversized relaycore.Reason = "oversized"
 
+// Every blocking reader owns enough space to batch even at rest. Only
+// a full read grows it, and only a grown reader needs an idle deadline.
+const idleBatch = 2
+const batchHold = time.Second
+
+type packetBatch struct {
+	in, out   []ipv4.Message
+	decisions []relaycore.Decision
+}
+
+func (b *packetBatch) resize(n, size int) {
+	old := b.in
+	b.in = make([]ipv4.Message, n)
+	b.out = make([]ipv4.Message, n)
+	b.decisions = make([]relaycore.Decision, n)
+	for i := range b.in {
+		if i < len(old) {
+			b.in[i].Buffers = old[i].Buffers
+		} else {
+			b.in[i].Buffers = [][]byte{make([]byte, size)}
+		}
+		b.out[i].Buffers = make([][]byte, 1)
+	}
+}
+
 // serve reads one port in batches until its socket closes, and writes each
 // forward through the socket of the port the core names.
 func (s *Server) serve(k *sock) {
-	batch := max(s.cfg.Batch, 1)
-	rms := make([]ipv4.Message, batch)
-	for i := range rms {
-		rms[i].Buffers = [][]byte{make([]byte, s.cfg.MaxDatagram)}
-	}
-	type out struct {
-		from netip.AddrPort
-		msgs []ipv4.Message
-	}
-	var outs []out
-	decisions := make([]relaycore.Decision, batch)
+	limit := max(s.cfg.Batch, 1)
+	idle := min(limit, idleBatch)
+	var batch packetBatch
+	batch.resize(idle, s.cfg.MaxDatagram)
+	var deadline time.Time
 	for {
+		rms, decisions := batch.in, batch.decisions
 		n, err := k.pc.ReadBatch(rms, 0)
 		if err != nil {
+			if !deadline.IsZero() && errors.Is(err, os.ErrDeadlineExceeded) {
+				deadline = time.Time{}
+				if err = k.conn.SetReadDeadline(deadline); err == nil {
+					batch.resize(idle, s.cfg.MaxDatagram)
+					continue
+				}
+			}
+			s.lostReader(k, err)
 			return
 		}
 		s.m.readBatch.Observe(float64(n))
@@ -389,20 +423,25 @@ func (s *Server) serve(k *sock) {
 			}
 		}
 		s.mu.Unlock()
-		outs = outs[:0]
+		out := batch.out[:0]
+		var from, to netip.AddrPort
+		var dst *net.UDPAddr
 		for i := range n {
 			d := decisions[i]
 			switch d.Verdict {
 			case relaycore.Forward:
-				j := len(outs) - 1
-				if j < 0 || outs[j].from != d.From {
-					outs = append(outs, out{from: d.From})
-					j++
+				if d.From != from || d.To != to {
+					if len(out) > 0 {
+						s.write(from, out)
+						out = out[:0]
+					}
+					from, to = d.From, d.To
+					dst = net.UDPAddrFromAddrPort(to)
 				}
-				outs[j].msgs = append(outs[j].msgs, ipv4.Message{
-					Buffers: [][]byte{rms[i].Buffers[0][:rms[i].N]},
-					Addr:    net.UDPAddrFromAddrPort(d.To),
-				})
+				msg := &batch.out[len(out)]
+				msg.Buffers[0] = rms[i].Buffers[0][:rms[i].N]
+				msg.Addr = dst
+				out = batch.out[:len(out)+1]
 			case relaycore.Register:
 				s.enqueue(d.Registration)
 			case relaycore.Acknowledge:
@@ -417,10 +456,40 @@ func (s *Server) serve(k *sock) {
 				}
 			}
 		}
-		for _, o := range outs {
-			s.write(o.from, o.msgs)
+		if len(out) > 0 {
+			s.write(from, out)
+		}
+		full := n == len(rms)
+		if full && n < limit {
+			batch.resize(min(2*n, limit), s.cfg.MaxDatagram)
+		}
+		// Refresh at most twice a second. A low trickle of registrations
+		// must not pin the buffers a previous burst needed.
+		if len(batch.in) > idle && (full || n > idle) && deadline.Sub(now) <= batchHold/2 {
+			deadline = now.Add(batchHold)
+			if err := k.conn.SetReadDeadline(deadline); err != nil {
+				s.lostReader(k, err)
+				return
+			}
 		}
 	}
+}
+
+// lostReader retires only its own socket. A bind or shutdown may already
+// have removed it and another reader may now own the address.
+func (s *Server) lostReader(k *sock, err error) {
+	s.smu.Lock()
+	if s.socks[k.local] != k {
+		s.smu.Unlock()
+		return
+	}
+	delete(s.socks, k.local)
+	k.conn.Close()
+	s.m.ports.Set(float64(len(s.socks)))
+	s.m.unbound.Inc()
+	s.smu.Unlock()
+	s.log.Error().Err(err).Stringer("port", k.local).Msg("reader stopped, retrying bind")
+	notify(s.readerLost)
 }
 
 func (s *Server) write(from netip.AddrPort, msgs []ipv4.Message) {
@@ -429,17 +498,19 @@ func (s *Server) write(from netip.AddrPort, msgs []ipv4.Message) {
 		s.m.writeFailed.Add(float64(len(msgs)))
 		return
 	}
-	var bytes int
-	for _, m := range msgs {
-		bytes += len(m.Buffers[0])
-	}
 	sent := 0
 	for sent < len(msgs) {
 		n, err := k.pc.WriteBatch(msgs[sent:], 0)
+		if n > 0 {
+			sent += n
+		}
 		if err != nil || n <= 0 {
 			break
 		}
-		sent += n
+	}
+	var bytes int
+	for _, m := range msgs[:sent] {
+		bytes += len(m.Buffers[0])
 	}
 	s.m.forwarded.Add(float64(sent))
 	s.m.forwardedBytes.Add(float64(bytes))
@@ -593,21 +664,47 @@ func (s *Server) writeSnapshot() error {
 	return nil
 }
 
-// answerProbes echoes probes on the probe port, up to the relay-wide cap.
-func (s *Server) answerProbes(k *sock) {
+// serveProbes replaces a failed probe socket without resetting its rate
+// limit. Cancellation wakes both a blocked read and a pending retry.
+func (s *Server) serveProbes(ctx context.Context, k *sock) {
 	probes := relaycore.NewProbes(s.cfg.Core)
 	buf := make([]byte, 64)
 	for {
-		n, from, err := k.conn.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			return
+		conn := k.conn
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		for {
+			n, from, err := k.conn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				if ctx.Err() == nil {
+					s.log.Error().Err(err).Msg("probe reader stopped")
+				}
+				break
+			}
+			switch reply, reason := probes.Reply(time.Now(), buf[:n]); {
+			case reply != nil:
+				if _, err := k.conn.WriteToUDPAddrPort(reply, from); err == nil {
+					s.m.probes.Inc()
+				} else {
+					s.m.writeFailed.Inc()
+				}
+			case reason == relaycore.Limited:
+				s.m.probesLimited.Inc()
+			}
 		}
-		switch reply, reason := probes.Reply(time.Now(), buf[:n]); {
-		case reply != nil:
-			k.conn.WriteToUDPAddrPort(reply, from)
-			s.m.probes.Inc()
-		case reason == relaycore.Limited:
-			s.m.probesLimited.Inc()
+		stop()
+		k.conn.Close()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(s.cfg.RebindEvery):
+			}
+			next, err := s.listen(s.cfg.Probe)
+			if err == nil {
+				k = next
+				break
+			}
+			s.log.Error().Err(err).Msg("retrying probe bind")
 		}
 	}
 }

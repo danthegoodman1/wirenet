@@ -24,6 +24,12 @@ func (c *Core) Actions(now time.Time) []Action {
 		if st.busy || !st.dirty || st.observe || now.Before(st.retryAt) {
 			continue
 		}
+		if st.readDue {
+			st.readDue = false
+			st.observe = true
+			c.emit(Observe{Namespace: name})
+			continue
+		}
 		st.dirty = false
 		i := c.ifaces[st.iface]
 		ops := c.plan(now, st, i)
@@ -221,8 +227,12 @@ func (c *Core) planReconcile(now time.Time, st *nsState, i *iface) []kernel.Op {
 				u.Endpoint, need = tp.endpoint, true
 			}
 		case chosen != tp.endpoint:
-			// The desired path moved, as on failover.
-			u.Endpoint, need = tp.endpoint, true
+			// A healthy roam wins over a change in preference.
+			if inst.Endpoint != chosen && slices.Contains(tp.accept, inst.Endpoint) {
+				st.chosen[key] = tp.endpoint
+			} else {
+				u.Endpoint, need = tp.endpoint, true
+			}
 		case inst.Endpoint.IsValid() && !slices.Contains(tp.accept, inst.Endpoint):
 			// A roam to an endpoint no current path names, such as a port
 			// an edge gave up, strands the peer; a roam between the
@@ -357,14 +367,34 @@ func (c *Core) settled(now time.Time, st *nsState, i *iface) {
 		i.priv = model.Key{}
 		i.phase, i.attachSent = registering, true
 		c.emit(CallAttach{Request: c.attachRequest(i)})
-	case configuring:
+	case configuring, ready:
+		if len(i.waiting) == 0 {
+			return
+		}
+		if !c.liveBinding(i) {
+			c.failHandover(i, errSuperseded)
+			return
+		}
 		// A workload sends as soon as it holds its namespace, so the
 		// namespace waits, a bounded time, for the slots it holds back.
 		if len(st.awaiting) > 0 && now.Before(i.handoverBy) {
 			return
 		}
-		i.phase = ready
-		c.emit(WriteJournal{Entry: c.entry(i)})
+		if c.resolver && (!i.dnsReady || i.dnsRevision != st.revision) {
+			if i.dnsBy.IsZero() || i.dnsRevision != st.revision {
+				if i.dnsBy.IsZero() {
+					i.dnsBy = now.Add(c.cfg.AttachTimeout)
+				}
+				i.dnsRevision, i.dnsReady = st.revision, false
+				c.emit(SyncResolver{})
+			}
+			return
+		}
+		i.clearDNS()
+		if i.phase == configuring {
+			i.phase = ready
+			c.emit(WriteJournal{Entry: c.entry(i)})
+		}
 		for _, req := range i.waiting {
 			c.emit(Reply{Request: req, Interface: c.describe(i)})
 		}
@@ -535,16 +565,19 @@ func (c *Core) Observed(now time.Time, ns kernel.Namespace, err error) {
 	}
 	st.observe = false
 	st.dirty = true
+	if err != nil && !errors.Is(err, kernel.ErrNoNamespace) {
+		st.readDue = true
+		st.readFailures++
+		st.retryAt = now.Add(c.backoff(st.readFailures))
+		c.Stats.Failures++
+		return
+	}
+	st.readFailures = 0
 	if errors.Is(err, kernel.ErrNoNamespace) {
 		st.exists = false
 		if c.lost(st) {
 			c.scan()
 		}
-		return
-	}
-	if err != nil {
-		st.observe = true
-		st.retryAt = now.Add(c.backoff(st.failures + 1))
 		return
 	}
 	st.exists = true
@@ -586,7 +619,7 @@ func (c *Core) Observed(now time.Time, ns kernel.Namespace, err error) {
 			delete(st.chosen, key)
 		}
 	}
-	if i, ok := c.ifaces[st.iface]; ok && i.phase == ready && (!hasDev || !dev.HasKey || dev.PublicKey != i.pub) {
+	if i, ok := c.ifaces[st.iface]; ok && (i.phase == ready || i.phase == configuring) && (!hasDev || !dev.HasKey || dev.PublicKey != i.pub) {
 		// The device vanished or changed behind the agent's back: its key
 		// is gone, and so is the interface.
 		i.phase = detaching

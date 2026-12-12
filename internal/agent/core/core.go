@@ -161,6 +161,12 @@ type Reply struct {
 	Err       error
 }
 
+// ReserveCounters persists a block before the first packet using it.
+// A persistence failure must stop dispatch of all later actions.
+type ReserveCounters struct{ Through uint64 }
+
+func (ReserveCounters) isAction() {}
+
 // SendRegistration sends a registration datagram from a device's listen
 // port, so the NAT mapping it opens is the one WireGuard's traffic uses.
 type SendRegistration struct {
@@ -198,6 +204,12 @@ const (
 	SessionPoll    = 2 * time.Millisecond
 	SessionPollMax = 128 * time.Millisecond
 )
+
+// SyncResolver asks the driver to serve the latest zones. ResolverDone
+// reports which namespaces could open all their listeners.
+type SyncResolver struct{}
+
+func (SyncResolver) isAction() {}
 
 // Scan asks for a snapshot of the kernel, which comes back through Scanned,
 // to find devices the agent made in namespaces only a process holds.
@@ -264,6 +276,12 @@ type iface struct {
 	// slots still wait for.
 	deadline   time.Time
 	handoverBy time.Time
+	// dnsBy bounds listener retries. dnsRevision is the revision sent,
+	// dnsReady its successful acknowledgment.
+	dnsBy       time.Time
+	dnsRevision uint64
+	dnsReady    bool
+	dnsErr      error
 	// waiting holds attach calls answered once the interface is ready, or
 	// with an error if it aborts; detachers, detach calls answered once it
 	// is torn down.
@@ -328,7 +346,11 @@ type nsState struct {
 	checking bool
 	busy     bool
 	dirty    bool
-	observe  bool
+	observe  bool // A read is in flight.
+	// readDue blocks writes until a fresh observation. A failed read leaves
+	// this set, with retryAt bounding the next attempt.
+	readDue      bool
+	readFailures int
 	// revision is the network revision last reconciled against.
 	revision uint64
 	// nextDrain is when the earliest draining peer's grace ends.
@@ -387,20 +409,22 @@ type relayHealth struct {
 
 // Core is one host's agent logic.
 type Core struct {
-	cfg     Config
-	rand    io.Reader
-	desired *api.HostState
+	resolver bool
+	cfg      Config
+	rand     io.Reader
+	desired  *api.HostState
 	// synced records a poll answered since start; until then, interfaces
 	// adopted from the kernel keep what they hold.
-	synced  bool
-	ifaces  map[model.InterfaceID]*iface
-	ns      map[string]*nsState
-	relays  map[model.RelayID]*relayHealth
-	badPort map[uint16]bool
-	actions []Action
-	batches uint64
-	counter uint64
-	nonce   uint64
+	synced   bool
+	ifaces   map[model.InterfaceID]*iface
+	ns       map[string]*nsState
+	relays   map[model.RelayID]*relayHealth
+	badPort  map[uint16]bool
+	actions  []Action
+	batches  uint64
+	counter  uint64
+	reserved uint64
+	nonce    uint64
 	// nextRelease is when releases the control plane failed to take are
 	// sent again.
 	nextRelease  time.Time

@@ -384,6 +384,10 @@ func (c *Client) Attach(ctx context.Context, req api.AttachRequest) (*api.Attach
 	return &resp, nil
 }
 
+func (c *Client) Quiesce(ctx context.Context, id model.InterfaceID) (api.Drain, error) {
+	return call[api.Drain](c, ctx, "POST", "/v1/agent/quiesce", api.QuiesceRequest{Interface: id})
+}
+
 func (c *Client) Release(ctx context.Context, ids []model.InterfaceID) error {
 	return c.do(ctx, "POST", "/v1/agent/release", api.ReleaseRequest{Interfaces: ids}, nil, c.timeout)
 }

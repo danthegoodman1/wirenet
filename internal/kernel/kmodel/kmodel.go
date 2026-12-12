@@ -38,6 +38,8 @@ type Kernel struct {
 	nextRef int
 	// Fail, when set, decides whether an operation fails before it runs.
 	Fail func(op kernel.Op) error
+	// BeforeFlowDelete can interrupt a flush after sockets have closed.
+	BeforeFlowDelete func() error
 	// Moves records every allowed IP a SetPeers took from another peer.
 	Moves []Move
 	// Flushed records every flow a Flush or Sweep removed, with its
@@ -57,19 +59,31 @@ type Kernel struct {
 // does: a Flush by the address the flow dialed or the address it was
 // translated to, a Sweep by the translated address alone, the one its far
 // end sends from. Loopback is never matched.
-func (k *Kernel) flush(ns *Netns, match func(netip.Addr) bool, sweep bool) kernel.Result {
+func (k *Kernel) flush(ns *Netns, match func(netip.Addr) bool, sweep bool) (kernel.Result, error) {
 	var r kernel.Result
 	hit := func(a netip.Addr) bool { return a.IsValid() && !a.IsLoopback() && match(a) }
+	var selected []uint64
 	for _, id := range slices.Sorted(maps.Keys(ns.Flows)) {
 		f := ns.Flows[id]
 		if hit(f.Remote) || !sweep && hit(f.Dialed) {
-			k.Flushed = append(k.Flushed, Flushed{Namespace: ns.Name, Flow: *f})
-			delete(ns.Flows, id)
-			r.Conntrack++
-			r.Sockets++
+			selected = append(selected, id)
+			if !f.Closed {
+				f.Closed = true
+				r.Sockets++
+			}
 		}
 	}
-	return r
+	if k.BeforeFlowDelete != nil && len(selected) > 0 {
+		if err := k.BeforeFlowDelete(); err != nil {
+			return r, err
+		}
+	}
+	for _, id := range selected {
+		k.Flushed = append(k.Flushed, Flushed{Namespace: ns.Name, Flow: *ns.Flows[id]})
+		delete(ns.Flows, id)
+		r.Conntrack++
+	}
+	return r, nil
 }
 
 // sessions lists the peers of d a handshake would have completed with: a
@@ -129,7 +143,8 @@ type Netns struct {
 
 // Flow is one connection a namespace's conntrack and sockets hold.
 type Flow struct {
-	ID uint64
+	Closed bool // Socket destroyed, translation still present.
+	ID     uint64
 	// Remote is the far end's address after translation: the address
 	// conntrack translated the flow to, and the socket's peer.
 	Remote netip.Addr
@@ -440,12 +455,12 @@ func (k *Kernel) Run(op kernel.Op) (kernel.Result, error) {
 		ns.Rules = rs
 		return kernel.Result{}, nil
 	case kernel.Flush:
-		return k.flush(ns, func(a netip.Addr) bool { return slices.Contains(op.Addrs, a) }, false), nil
+		return k.flush(ns, func(a netip.Addr) bool { return slices.Contains(op.Addrs, a) }, false)
 	case kernel.Sweep:
 		return k.flush(ns, func(a netip.Addr) bool {
 			inside := slices.ContainsFunc(op.Prefixes, func(p netip.Prefix) bool { return p.Contains(a) })
 			return inside && !slices.Contains(op.Addrs, a)
-		}, true), nil
+		}, true)
 	case kernel.ReadSessions:
 		d, ok := ns.Devices[op.Device]
 		if !ok {

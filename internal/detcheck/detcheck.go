@@ -30,7 +30,7 @@ import (
 const Directive = "//wirenet:deterministic"
 
 var allowedStd = map[string]bool{
-	"bytes": true, "cmp": true, "context": true, "container/heap": true, "crypto/hmac": true,
+	"bytes": true, "cmp": true, "context": true, "container/heap": true, "container/list": true, "crypto/hmac": true,
 	"crypto/sha256": true, "crypto/subtle": true, "encoding/base32": true, "encoding/base64": true,
 	"encoding/binary": true, "encoding/hex": true, "encoding/json": true,
 	"errors": true, "fmt": true, "hash": true, "io": true, "iter": true,

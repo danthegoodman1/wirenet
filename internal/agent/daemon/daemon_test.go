@@ -59,7 +59,8 @@ func (soloCP) Attach(ctx context.Context, req api.AttachRequest) (*api.AttachRes
 	return &api.AttachResponse{Interface: req.Interface, State: n}, nil
 }
 
-func (soloCP) Release(context.Context, []model.InterfaceID) error { return nil }
+func (soloCP) Quiesce(context.Context, model.InterfaceID) (api.Drain, error) { return api.Drain{}, nil }
+func (soloCP) Release(context.Context, []model.InterfaceID) error            { return nil }
 
 func (soloCP) Renew(context.Context, []model.InterfaceID) (api.RenewResponse, error) {
 	return api.RenewResponse{}, nil
@@ -71,6 +72,9 @@ func (soloCP) HostState(ctx context.Context, _ uint64, _ time.Duration) (api.Sta
 }
 
 type memJournal struct{}
+
+func (memJournal) LoadCounter() (uint64, error) { return 0, nil }
+func (memJournal) ReserveCounters(uint64) error { return nil }
 
 func (memJournal) Load() ([]agentcore.JournalEntry, error) { return nil, nil }
 func (memJournal) Write(agentcore.JournalEntry) error      { return nil }
@@ -84,14 +88,15 @@ type gatedResolver struct {
 	once    sync.Once
 }
 
-func (r *gatedResolver) Sync(zones map[string]dns.Served, settled bool) {
+func (r *gatedResolver) Sync(zones map[string]dns.Served, settled bool) map[string]error {
 	if len(zones) == 0 {
-		return
+		return nil
 	}
 	r.once.Do(func() {
 		close(r.syncing)
 		<-r.gate
 	})
+	return nil
 }
 
 func TestAnAttachIsAnsweredOnceItsResolverListens(t *testing.T) {
@@ -261,3 +266,54 @@ func TestAnUnderlayChangeBeforeDesiredStateKeepsTheEarlierFilter(t *testing.T) {
 type egressFunc func([]netip.Prefix) error
 
 func (f egressFunc) EnsureEgress(b []netip.Prefix) error { return f(b) }
+
+// failingResolver leaves the first listener setup incomplete.
+type failingResolver struct {
+	failures int
+}
+
+func (r *failingResolver) Sync(zones map[string]dns.Served, _ bool) map[string]error {
+	failed := map[string]error{}
+	for name := range zones {
+		if r.failures > 0 {
+			r.failures--
+			failed[name] = errors.New("bind failed")
+		}
+	}
+	return failed
+}
+
+func TestAttachNeedsAllResolverListeners(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int
+		success  bool
+	}{{"retry", 1, true}, {"permanent", 100, false}, {"disabled", -1, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cfg := DefaultConfig("h1")
+			cfg.Core.AttachTimeout = time.Second
+			d := New(cfg, agentcore.New(cfg.Core, prng.New(1)), &lockedKernel{k: kmodel.New()}, soloCP{}, memJournal{}, nil, nil, NewMetrics(prometheus.NewRegistry()), zerolog.Nop())
+			if tc.failures >= 0 {
+				d.Resolver = &failingResolver{tc.failures}
+			}
+			go d.Run(ctx)
+			<-d.Up()
+			li, err := d.Attach(ctx, api.LocalAttach{Name: "w", Network: "n", Service: "s"})
+			if tc.success {
+				if err != nil || !li.Ready || li.Resolver.IsValid() != (tc.failures >= 0) {
+					t.Fatalf("attach: %+v %v", li, err)
+				}
+			} else {
+				if !errors.Is(err, agentcore.ErrAttachFailed) || li.Ready {
+					t.Fatalf("attach: %+v %v", li, err)
+				}
+				snap, err := d.kern.Snapshot(cfg.Core.Prefix, cfg.Core.AliasPrefix())
+				if err != nil || len(snap.Namespaces) != 0 {
+					t.Fatalf("leaked namespace: %+v %v", snap, err)
+				}
+			}
+		})
+	}
+}

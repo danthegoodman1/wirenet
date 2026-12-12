@@ -9,12 +9,14 @@ import (
 	"github.com/danthegoodman1/wirenet/internal/api"
 	"github.com/danthegoodman1/wirenet/internal/compile"
 	"github.com/danthegoodman1/wirenet/internal/model"
+	"github.com/danthegoodman1/wirenet/internal/slots"
 	"github.com/danthegoodman1/wirenet/internal/store"
 )
 
 // scope limits an edge reconciliation to the pairs a change can affect.
 type scope struct {
 	iface    model.InterfaceID
+	addingTo model.ServiceID // a new attach that grows this service
 	service  model.ServiceID
 	services [2]model.ServiceID
 	all      bool
@@ -67,63 +69,43 @@ func (s scope) covers(x, y store.Interface) bool {
 	return x.Service == a && y.Service == b || x.Service == b && y.Service == a
 }
 
-// pairs lists the pairs of connected interfaces within scope, each ordered as
-// an edge stores it. connected is sorted by identifier.
-func (s scope) pairs(connected []store.Interface) [][2]store.Interface {
-	var out [][2]store.Interface
-	if s.all {
-		for i, x := range connected {
-			for _, y := range connected[i+1:] {
-				out = append(out, [2]store.Interface{x, y})
-			}
-		}
-		return out
-	}
+// pairs visits policy-connected pairs in allocation order without
+// materializing pairs of whole interfaces. The input is sorted by ID.
+func (s scope) pairs(connected []store.Interface, links compile.Links, visit func(x, y *store.Interface)) {
+	// A single attach has one row to examine. Building a network-wide
+	// index here would visit every unrelated service.
 	if s.iface != "" {
 		i := slices.IndexFunc(connected, func(x store.Interface) bool { return x.ID == s.iface })
 		if i < 0 {
-			return nil
+			return
 		}
-		x := connected[i]
-		for _, y := range connected {
-			switch {
-			case y.ID < x.ID:
-				out = append(out, [2]store.Interface{y, x})
-			case y.ID > x.ID:
-				out = append(out, [2]store.Interface{x, y})
+		for j := range connected {
+			if i != j && connected[i].Host != connected[j].Host && links.Connects(connected[i], connected[j]) {
+				visit(&connected[min(i, j)], &connected[max(i, j)])
 			}
 		}
-		return out
+		return
 	}
-	if s.service != "" {
-		for i, x := range connected {
-			if x.Service != s.service {
-				continue
-			}
-			for j, y := range connected {
-				switch {
-				case j == i || j < i && y.Service == s.service:
-					// A pair within the service comes once, from its first.
-				case j < i:
-					out = append(out, [2]store.Interface{y, x})
-				default:
-					out = append(out, [2]store.Interface{x, y})
-				}
-			}
-		}
-		return out
-	}
+	neighbors := links.Neighbors(connected)
 	for i, x := range connected {
-		if x.Service != s.services[0] && x.Service != s.services[1] {
+		if s.service != "" && x.Service != s.service {
 			continue
 		}
-		for _, y := range connected[i+1:] {
-			if s.covers(x, y) {
-				out = append(out, [2]store.Interface{x, y})
+		if !s.all && s.service == "" && x.Service != s.services[0] && x.Service != s.services[1] {
+			continue
+		}
+		for _, j := range neighbors(x) {
+			y := &connected[j]
+			// A wildcard rule visits its named service first, even
+			// when the other interface has the lower ID.
+			if j <= i && (s.service == "" || y.Service == s.service) {
+				continue
+			}
+			if x.Host != y.Host && s.covers(x, *y) {
+				visit(&connected[min(i, j)], &connected[max(i, j)])
 			}
 		}
 	}
-	return out
 }
 
 // holdings is what a network holds once reconcileEdges has run, counted
@@ -142,6 +124,19 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 	ifaces, err := tx.Interfaces(n.ID)
 	if err != nil {
 		return holdings{}, err
+	}
+	// Check backend capacity before allocating any ports. A replacement
+	// leaves the count unchanged, even for an oversized legacy service.
+	if sc.addingTo != "" && len(ifaces) > slots.Count {
+		backends := 0
+		for _, i := range ifaces {
+			if i.Service == sc.addingTo && i.State == api.Live && compile.Built(i) {
+				backends++
+			}
+		}
+		if backends > slots.Count {
+			return holdings{}, apiErr(api.CodeExhausted, "service %s can hold at most %d live backends", sc.addingTo, slots.Count)
+		}
 	}
 	rules, err := tx.Rules(n.ID)
 	if err != nil {
@@ -164,14 +159,11 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 	})
 	var wanted [][2]model.InterfaceID
 	want := map[[2]model.InterfaceID]bool{}
-	for _, pair := range sc.pairs(connected) {
-		x, y := pair[0], pair[1]
-		if x.Host != y.Host && links.Connects(x, y) {
-			key := [2]model.InterfaceID{x.ID, y.ID}
-			want[key] = true
-			wanted = append(wanted, key)
-		}
-	}
+	sc.pairs(connected, links, func(x, y *store.Interface) {
+		key := [2]model.InterfaceID{x.ID, y.ID}
+		want[key] = true
+		wanted = append(wanted, key)
+	})
 	byID := map[model.InterfaceID]store.Interface{}
 	for _, i := range ifaces {
 		byID[i.ID] = i
@@ -193,6 +185,9 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 		key := [2]model.InterfaceID{e.A, e.B}
 		switch {
 		case want[key]:
+			if len(e.Ports) == 0 && !e.Dormant.IsZero() {
+				return holdings{}, missingPath(n)
+			}
 			have[key] = true
 			if !e.Dormant.IsZero() {
 				e.Dormant = time.Time{}
@@ -237,6 +232,9 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 		if have[key] || byID[key[0]].State != api.Live || byID[key[1]].State != api.Live {
 			continue
 		}
+		if len(relays) == 0 {
+			return holdings{}, missingPath(n)
+		}
 		e := store.Edge{Network: n.ID, A: key[0], B: key[1], Created: now}
 		if e.SecretAB, err = model.NewSecret(p.Rand); err != nil {
 			return holdings{}, err
@@ -258,6 +256,10 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 		touched = append(touched, relayIDs(e)...)
 	}
 	return h, bumpRelays(tx, touched)
+}
+
+func missingPath(n *store.Network) error {
+	return apiErr(api.CodeConflict, "network %s needs a relay to connect interfaces on different hosts", n.Name)
 }
 
 // expireDormant deletes edges dormant for a port quarantine. Their ports

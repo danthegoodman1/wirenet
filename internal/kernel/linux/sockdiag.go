@@ -85,14 +85,22 @@ func (d *sockDiag) list(family, proto uint8) ([]sock, error) {
 			if m.Header.Seq != seq {
 				continue
 			}
+			if m.Header.Flags&unix.NLM_F_DUMP_INTR != 0 {
+				return nil, errors.New("interrupted socket dump")
+			}
 			switch m.Header.Type {
 			case unix.NLMSG_DONE:
+				if len(m.Data) > 0 {
+					if err := netlinkError(m.Data); err != nil {
+						return nil, err
+					}
+				}
 				return out, nil
 			case unix.NLMSG_ERROR:
 				return nil, netlinkError(m.Data)
 			}
 			if len(m.Data) < inetDiagMsgLen {
-				continue
+				return nil, errors.New("short socket diagnostic")
 			}
 			s := sock{family: m.Data[0], proto: proto}
 			copy(s.id[:], m.Data[4:52])
@@ -153,28 +161,39 @@ func netlinkError(b []byte) error {
 	return unix.Errno(-code)
 }
 
-// destroyMatching destroys every connected TCP and UDP socket, in both
-// families, that match accepts, and returns how many went. A socket with a
-// loopback peer is the workload's own and never matches.
-func (d *sockDiag) destroyMatching(match func(sock) bool) (int, error) {
-	n := 0
+// connected snapshots non-loopback socket identities before a flush.
+func (d *sockDiag) connected() ([]sock, error) {
+	var out []sock
 	for _, family := range []uint8{unix.AF_INET, unix.AF_INET6} {
 		for _, proto := range []uint8{unix.IPPROTO_TCP, unix.IPPROTO_UDP} {
 			socks, err := d.list(family, proto)
 			if err != nil {
-				return n, err
+				return nil, err
 			}
 			for _, s := range socks {
-				if !s.remote.Addr().IsValid() || s.remote.Addr().IsUnspecified() || s.remote.Addr().IsLoopback() || !match(s) {
-					continue
+				if a := s.remote.Addr(); a.IsValid() && !a.IsUnspecified() && !a.IsLoopback() {
+					out = append(out, s)
 				}
-				// A socket that closed between the dump and now is fine.
-				if err := d.destroy(s); err != nil && !errors.Is(err, unix.ENOENT) {
-					return n, fmt.Errorf("destroy %v->%v: %w", s.local, s.remote, err)
-				}
-				n++
 			}
 		}
+	}
+	return out, nil
+}
+
+func (d *sockDiag) destroyMatching(sockets []sock, match func(sock) bool) (int, error) {
+	n := 0
+	for _, s := range sockets {
+		if !match(s) {
+			continue
+		}
+		// A socket that closed between the dump and now is fine.
+		if err := d.destroy(s); err != nil {
+			if errors.Is(err, unix.ENOENT) {
+				continue
+			}
+			return n, fmt.Errorf("destroy %v->%v: %w", s.local, s.remote, err)
+		}
+		n++
 	}
 	return n, nil
 }

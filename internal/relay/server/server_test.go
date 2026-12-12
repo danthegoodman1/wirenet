@@ -42,7 +42,7 @@ func (f *fakeCP) RelayState(ctx context.Context, since uint64, wait time.Duratio
 	}
 }
 
-func freePort(t *testing.T) uint16 {
+func freePort(t testing.TB) uint16 {
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
@@ -57,7 +57,7 @@ type edge struct {
 	st         api.RelayState
 }
 
-func newEdge(t *testing.T) edge {
+func newEdge(t testing.TB) edge {
 	lo := netip.MustParseAddr("127.0.0.1")
 	e := edge{
 		ab: netip.AddrPortFrom(lo, freePort(t)), ba: netip.AddrPortFrom(lo, freePort(t)),
@@ -86,7 +86,7 @@ func start(t *testing.T, dir string, cp *fakeCP) (*Server, context.CancelFunc, c
 	return srv, cancel, done
 }
 
-func udp(t *testing.T) *net.UDPConn {
+func udp(t testing.TB) *net.UDPConn {
 	c, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)

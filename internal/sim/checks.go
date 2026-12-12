@@ -22,7 +22,6 @@ import (
 	"github.com/danthegoodman1/wirenet/internal/kernel/kmodel"
 	"github.com/danthegoodman1/wirenet/internal/model"
 	"github.com/danthegoodman1/wirenet/internal/nft"
-	"github.com/danthegoodman1/wirenet/internal/slots"
 	"github.com/danthegoodman1/wirenet/internal/store"
 )
 
@@ -337,20 +336,15 @@ func (w *World) expect(net model.NetworkID, rev uint64, id model.InterfaceID) (e
 		if len(backends) == 0 {
 			continue
 		}
-		ids := make([]model.InterfaceID, len(backends))
-		for i, b := range backends {
-			ids[i] = b.ID
-		}
-		table := slots.Assign(ids)
 		for _, f := range families {
 			if f == nft.IPv4 && !to.addr4.IsValid() {
 				continue
 			}
-			addrs := make([]netip.Addr, len(table))
-			for slot, i := range table {
-				addrs[slot] = backends[i].Addr6
+			addrs := make([]netip.Addr, len(backends))
+			for i := range backends {
+				addrs[i] = backends[i].Addr6
 				if f == nft.IPv4 {
-					addrs[slot] = backends[i].Addr4
+					addrs[i] = backends[i].Addr4
 				}
 			}
 			e.maps[nft.MapName(to.id, f)] = addrs
@@ -413,15 +407,23 @@ func (w *World) compare(ns *kmodel.Netns, dev *kmodel.Device, e expected, strict
 		return fmt.Errorf("has no nftables table")
 	}
 	var names []string
+	var prev nft.Map
 	for _, m := range rs.Maps {
 		names = append(names, m.Name)
 		want, ok := e.maps[m.Name]
 		if !ok {
 			return fmt.Errorf("holds slot map %s, which nothing reaches", m.Name)
 		}
-		if !slices.Equal(m.Slots, want) {
-			return fmt.Errorf("slot map %s differs from its backends", m.Name)
+		// Maps are sorted by name. The two families of a service are
+		// consecutive and their candidate lists are in the same ID order.
+		var other []netip.Addr
+		if strings.TrimSuffix(m.Name, "_6") == strings.TrimSuffix(prev.Name, "_4") {
+			other = e.maps[prev.Name]
 		}
+		if err := checkOwners(m, want, prev, other); err != nil {
+			return err
+		}
+		prev = m
 	}
 	if !slices.Equal(names, slices.Sorted(maps.Keys(e.maps))) {
 		return fmt.Errorf("slot maps %v, want %v", names, slices.Sorted(maps.Keys(e.maps)))
@@ -923,4 +925,34 @@ func (w *World) compiledPeers(h *hostNode, net model.NetworkID, id model.Interfa
 		b = append(b, fmt.Sprintf("%s(draining=%v relays=%d allowed=%v)", p.Interface, p.Draining, len(p.Relays), p.Allowed))
 	}
 	return fmt.Sprintf("at revision %d, state %s, peers %v", n.Revision, x.State, b)
+}
+
+// checkOwners judges the installed map from eligibility alone, independent
+// of the agent's choice of hash or repair algorithm.
+func checkOwners(m nft.Map, want []netip.Addr, prev nft.Map, other []netip.Addr) error {
+	if len(m.Slots) != nft.Slots {
+		return fmt.Errorf("slot map %s holds %d entries", m.Name, len(m.Slots))
+	}
+	if other != nil && (len(want) != len(other) || len(prev.Slots) != nft.Slots) {
+		return fmt.Errorf("slot maps %s and %s differ in size", m.Name, prev.Name)
+	}
+	indices := make(map[netip.Addr]int, len(want))
+	for i, a := range want {
+		indices[a] = i
+	}
+	seen := make([]bool, len(want))
+	for slot, a := range m.Slots {
+		i, ok := indices[a]
+		if !ok {
+			return fmt.Errorf("slot map %s names ineligible backend %v", m.Name, a)
+		}
+		if other != nil && other[i] != prev.Slots[slot] {
+			return fmt.Errorf("slot %d differs across %s and %s", slot, m.Name, prev.Name)
+		}
+		seen[i] = true
+	}
+	if len(want) <= nft.Slots && slices.Contains(seen, false) {
+		return fmt.Errorf("slot map %s omits an eligible backend", m.Name)
+	}
+	return nil
 }

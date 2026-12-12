@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	agentcore "github.com/danthegoodman1/wirenet/internal/agent/core"
@@ -79,6 +80,32 @@ func (j *Journal) Write(e agentcore.JournalEntry) error {
 	if err != nil {
 		return err
 	}
+	return j.replace(path, b)
+}
+
+// LoadCounter reads the last block end. Only a missing file (new host or
+// upgrade) may start without a previous reservation.
+func (j *Journal) LoadCounter() (uint64, error) {
+	b, err := os.ReadFile(filepath.Join(j.dir, "counter"))
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	// Leave room to allocate the next block without wrapping.
+	return strconv.ParseUint(string(b), 10, 63)
+}
+
+func (j *Journal) ReserveCounters(through uint64) error {
+	if through>>63 != 0 {
+		return errors.New("registration counter exhausted")
+	}
+	return j.replace(filepath.Join(j.dir, "counter"), strconv.AppendUint(nil, through, 10))
+}
+
+// replace commits the contents and then the directory entry.
+func (j *Journal) replace(path string, b []byte) error {
 	tmp := path + ".tmp"
 	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
 	if err != nil {

@@ -171,23 +171,32 @@ func TestEachScopeListsThePairsItCovers(t *testing.T) {
 	rng := prng.New(3)
 	svcs := []model.ServiceID{"a", "b", "c"}
 	for round := range 200 {
+		adj := compile.Adjacency{}
+		for _, x := range svcs {
+			for _, y := range svcs {
+				if rng.Index(2) == 0 {
+					adj[[2]model.ServiceID{x, y}] = true
+				}
+			}
+		}
+		links := compile.NewLinks(adj, nil)
 		var connected []store.Interface
 		for i := range rng.Index(12) {
-			connected = append(connected, store.Interface{ID: model.InterfaceID(fmt.Sprintf("if-%02d", i)), Service: svcs[rng.Index(len(svcs))]})
+			connected = append(connected, store.Interface{ID: model.InterfaceID(fmt.Sprintf("if-%02d", i)), Service: svcs[rng.Index(len(svcs))], Host: model.HostID(fmt.Sprint(rng.Index(3)))})
 		}
 		for _, sc := range []scope{networkScope(), interfaceScope("if-03"), serviceScope("a"), servicesScope("a", "b"), servicesScope("c", "c")} {
 			var want [][2]model.InterfaceID
 			for i, x := range connected {
 				for _, y := range connected[i+1:] {
-					if sc.covers(x, y) {
+					if x.Host != y.Host && sc.covers(x, y) && adj.Connects(x.Service, y.Service) {
 						want = append(want, [2]model.InterfaceID{x.ID, y.ID})
 					}
 				}
 			}
 			var got [][2]model.InterfaceID
-			for _, p := range sc.pairs(connected) {
-				got = append(got, [2]model.InterfaceID{p[0].ID, p[1].ID})
-			}
+			sc.pairs(connected, links, func(x, y *store.Interface) {
+				got = append(got, [2]model.InterfaceID{x.ID, y.ID})
+			})
 			slices.SortFunc(got, cmpPair)
 			if !slices.Equal(got, want) {
 				t.Fatalf("round %d, scope %+v: pairs %v, want %v", round, sc, got, want)
@@ -202,7 +211,7 @@ func TestEachScopeListsThePairsItCovers(t *testing.T) {
 // one to the other on the sandboxes' host.
 func TestAHostLearnsTheAddressesOfServicesNoneOfItsInterfacesReach(t *testing.T) {
 	eachStore(t, func(t *testing.T, f *fixture) {
-		f.network(api.CreateNetwork{Name: "n", Prefix4: netip.MustParsePrefix("10.42.0.0/16")})
+		f.network(api.CreateNetwork{Name: "n", Relays: []model.RelayID{f.relay("r")}, Prefix4: netip.MustParsePrefix("10.42.0.0/16")})
 		db := f.service("n", "db", true)
 		box := f.service("n", "box", false)
 		other := f.service("n", "other", false)

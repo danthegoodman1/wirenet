@@ -96,7 +96,8 @@ func Upstream(path string) (netip.AddrPort, error) {
 // 127.0.0.53 and on the zone's extra addresses. Until the agent holds
 // desired state, settled is false and descriptors handed over at start
 // wait for their namespaces' zones, their queries queued.
-func (r *Resolver) Sync(zones map[string]dns.Served, settled bool) {
+func (r *Resolver) Sync(zones map[string]dns.Served, settled bool) map[string]error {
+	failed := map[string]error{}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	next := make(map[string]*dns.Zone, len(zones))
@@ -126,6 +127,7 @@ func (r *Resolver) Sync(zones map[string]dns.Served, settled bool) {
 			}
 			s, err := r.open(ns, key, netip.AddrPortFrom(a, 53))
 			if err != nil {
+				failed[ns] = errors.Join(failed[ns], err)
 				r.log.Warn().Err(err).Str("namespace", ns).Stringer("addr", a).Msg("resolver socket")
 				continue
 			}
@@ -135,7 +137,7 @@ func (r *Resolver) Sync(zones map[string]dns.Served, settled bool) {
 		}
 	}
 	if !settled {
-		return
+		return failed
 	}
 	// Descriptors no namespace claimed belong to namespaces gone while the
 	// agent was down.
@@ -144,6 +146,7 @@ func (r *Resolver) Sync(zones map[string]dns.Served, settled bool) {
 		r.store.remove(name)
 		delete(r.adopted, name)
 	}
+	return failed
 }
 
 // Close stops serving; the sockets stay in the descriptor store.

@@ -105,7 +105,7 @@ sudo bin/wirenetctl attach db-1 shop db > db.json
 sudo bin/wirenetctl attach web-1 shop web > web.json
 ```
 
-Each attach answers with the workload's namespace, address, interface and resolver. Serve from `db-1` and dial it by name from `web-1`:
+Each attach answers with the workload's namespace, address, interface and resolver. The resolver address is present only with DNS enabled and listeners ready. Reuse the same workload name, service, network, kind and member for a retry. While an agent waits for its first poll after restart, retry a response of `503 unavailable`. Serve from `db-1` and dial it by name from `web-1`:
 
 ```console
 echo "hello from db-1" > index.html
@@ -172,7 +172,7 @@ flowchart LR
 
 Every relay in a network's set carries traffic. Each edge sends through the relay with the highest rendezvous-hash weight for its two interfaces, among those its agent's probes find up. Both ends compute the same weights, so they choose the same relay, and a network's edges spread evenly over its relays.
 
-The relay batches reads and writes with `recvmmsg` and `sendmmsg` and keeps no crypto, conntrack or per-flow state. Two interfaces on the same host skip it over loopback, still encrypted.
+The relay batches reads and writes with `recvmmsg` and `sendmmsg` and keeps no crypto, conntrack or per-flow state. Two interfaces on the same host skip it over loopback, still encrypted. A network without relays rejects changes that require a cross-host path. Keep the agent journal across restarts, including the counter reservation file.
 
 ### Failover
 
@@ -221,7 +221,7 @@ table inet wirenet {
 }
 ```
 
-The slot count stays fixed, so a backend change rewrites only the slots whose backend moved. Conntrack pins each connection to its backend and translates the replies, so the application sees answers from the address it dialed. IPv6 is always on; IPv4 is opt-in per service.
+Each service supports up to 1,024 live backends. Every eligible backend gets at least one slot in each family. The agent rewrites only changed slots, including any it redistributes to give a backend its first slot. Conntrack pins each connection to its backend and translates the replies, so the application sees answers from the address it dialed. IPv6 is always on; IPv4 is opt-in per service.
 
 A service's members can hold names, for software whose members address each other one by one, such as etcd. An attach with `--member etcd-1` makes `etcd-1.etcd.shop.internal` resolve to that workload's own address, while `etcd.shop.internal` still spreads connections over every member. One live workload holds a name. `--replace` revokes the holder and hands the name over in one transaction, so a member moves hosts while its peers keep their configuration, and the replaced process reaches none of them:
 
@@ -259,8 +259,10 @@ A change sends one message to each host with a policy-connected interface. Each 
 | Change | Order |
 |---|---|
 | Add a backend | Install its peer, then add its slots |
-| Remove a backend | Remove its slots; after a grace period, remove its peer, flush its conntrack entries and destroy the sockets addressed to it |
+| Remove a backend | Remove its slots; after a grace period, remove its peer, destroy its sockets and then remove their conntrack entries |
 | Revoke an interface | Remove its slots, peer, conntrack entries and sockets at once |
+
+For a graceful replacement, start the new backend, then call `wirenetctl quiesce IFACE` on the old host. Keep the process running while existing requests finish. The response gives the shared deadline. Retry the same call without extending it. The member name is released immediately. Stop the process and call `wirenetctl detach IFACE` when done or at the deadline. Detach alone still tears down immediately. A revocation or a service in `cutover` mode skips the wait. Upgrade the control plane and participating agents first.
 
 Each client flips in one step. Across clients the change is eventually consistent, and each agent reports how long its namespaces took to settle (`wirenet_agent_convergence_seconds`).
 

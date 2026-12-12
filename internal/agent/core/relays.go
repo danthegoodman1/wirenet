@@ -113,6 +113,12 @@ func (c *Core) relaysChanged(ids map[model.RelayID]bool) {
 		n, ok := c.desired.Networks[i.network]
 		if ok && slices.ContainsFunc(n.Relays, func(r api.RelayRef) bool { return ids[r.Relay] }) {
 			st.dirty = true
+			// WireGuard may have moved a peer to any of its paths since the
+			// last observation. Read the actual device before deciding which
+			// of its endpoints need changing.
+			if (i.phase == ready || i.phase == configuring) && len(st.relayed) > 0 {
+				st.readDue = true
+			}
 		}
 	}
 }
@@ -391,7 +397,7 @@ func (c *Core) register(now time.Time, st *nsState, want func(model.Key, netip.A
 		return nil
 	}
 	x, ok := n.Interface(i.id)
-	if !ok || x.State != api.Live {
+	if !ok || x.State != api.Live && !(x.State == api.Released && now.Before(x.DrainUntil)) {
 		return nil
 	}
 	var sent []sentTo
@@ -421,12 +427,19 @@ func (c *Core) register(now time.Time, st *nsState, want func(model.Key, netip.A
 	return sent
 }
 
-// nextCounter derives a registration counter from the clock, so it survives
-// an agent restart, and keeps it rising within a run.
+// RestoreCounter skips every counter the previous process could have sent.
+// The driver calls it before Start.
+func (c *Core) RestoreCounter(through uint64) {
+	c.counter, c.reserved = through, through
+}
+
+// nextCounter keeps the wall clock as a floor for upgrades from agents
+// without a journaled counter. A burst can run ahead of the clock.
 func (c *Core) nextCounter(now time.Time) uint64 {
-	v := uint64(now.UnixMilli())
-	if v <= c.counter {
-		v = c.counter + 1
+	v := max(uint64(max(now.UnixMilli(), 0)), c.counter+1)
+	if v > c.reserved {
+		c.reserved = v + (1 << 16) - 1
+		c.emit(ReserveCounters{Through: c.reserved})
 	}
 	c.counter = v
 	return v
@@ -446,6 +459,10 @@ func (c *Core) UnderlayChanged(now time.Time) {
 func (c *Core) Tick(now time.Time) {
 	for _, id := range slices.Sorted(maps.Keys(c.ifaces)) {
 		i := c.ifaces[id]
+		if !i.dnsBy.IsZero() && !now.Before(i.dnsBy) && !i.phase.tearingDown() {
+			c.failHandover(i, errors.Join(errors.New("resolver did not start in time"), i.dnsErr))
+			continue
+		}
 		switch {
 		case (i.phase == creating || i.phase == registering) && !now.Before(i.deadline):
 			c.abort(i, errAttachTimeout)
@@ -480,7 +497,7 @@ func (c *Core) Tick(now time.Time) {
 		c.scan()
 		for _, name := range slices.Sorted(maps.Keys(c.ns)) {
 			st := c.ns[name]
-			if i, ok := c.ifaces[st.iface]; ok && i.phase == ready && !st.busy && !st.observe {
+			if i, ok := c.ifaces[st.iface]; ok && i.phase == ready && !st.busy && !st.observe && !st.readDue {
 				st.observe = true
 				c.emit(Observe{Namespace: name})
 			}
@@ -511,6 +528,9 @@ func (c *Core) NextWake(now time.Time) time.Time {
 	soonest(c.nextWithdrawal)
 	for _, id := range slices.Sorted(maps.Keys(c.ifaces)) {
 		i := c.ifaces[id]
+		if !i.phase.tearingDown() {
+			soonest(i.dnsBy)
+		}
 		switch {
 		case i.phase == creating || i.phase == registering:
 			soonest(i.deadline)

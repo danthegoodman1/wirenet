@@ -59,7 +59,7 @@ const (
 	// drops.
 	removeUnwanted = "\tfor _, key := range slices.SortedFunc(maps.Keys(st.peers), compareKey) {\n\t\tif want[key] {\n"
 	// destroyFlushed is the kernel's destruction of a flush's sockets.
-	destroyFlushed = "n, err := h.diag.destroyMatching(func(s sock) bool {\n\t\treturn cm.carried[flowTuple{s.proto, s.local, s.remote}] || !sweep && match(s.remote.Addr())\n\t})"
+	destroyFlushed = "n, err := h.diag.destroyMatching(sockets, func(s sock) bool {\n\t\treturn cm.carried[flowTuple{s.proto, s.local, s.remote}] || !sweep && match(s.remote.Addr())\n\t})"
 	// appendLog is the relay committer's write of registrations to its log.
 	appendLog = "\t\t\tif err := s.disk.Append(batch); err != nil {\n\t\t\t\treturn fmt.Errorf(\"registration log: %w\", err)\n\t\t\t}\n"
 )
@@ -231,7 +231,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "kernel-flush-skips-socket-destroy",
 		Breaks: "a flush destroys the sockets addressed to a removed peer (SOCK_DESTROY), since flushing conntrack leaves them",
-		Edits:  []Edit{{linuxKernel, destroyFlushed, "n, err := 0, error(nil)"}},
+		Edits:  []Edit{{linuxKernel, destroyFlushed, "_ = sockets\n n, err := 0, error(nil)"}},
 		Catch:  []string{"kernel"},
 	},
 	{
@@ -278,7 +278,7 @@ var Mutants = []Mutant{
 		Breaks: "an IPv4 address waits out its quarantine from its holder's drain, so a late drain never frees an address peers still route",
 		Edits: []Edit{
 			{cpPlane, "\t\ti.State, i.Ended = api.Released, now\n\t\tif _, err := p.end(tx, now, i, false); err != nil {", "\t\ti.State, i.Ended = api.Released, now\n\t\tif _, err := p.end(tx, now, i, true); err != nil {"},
-			{cpPlane, "\t\tif i.Addr4.IsValid() {\n\t\t\tif err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {\n\t\t\t\treturn 0, err\n\t\t\t}\n\t\t}\n", ""},
+			{cpPlane, "\t\tif i.Addr4.IsValid() {\n\t\t\tif err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {\n\t\t\t\treturn err\n\t\t\t}\n\t\t}\n", ""},
 		},
 		Catch: []string{"cp"},
 	},
@@ -530,7 +530,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "attach-answered-before-resolver",
 		Breaks: "an attach is answered once its namespace's stub resolver listens, so a workload that resolves at start is answered",
-		Edits:  []Edit{{agentDaemon, "if d.Resolver != nil && a.Err == nil && a.Interface.Ready {", "if false {"}},
+		Edits:  []Edit{{agentDaemon, "d.core.EnableResolver()", ""}},
 		Catch:  []string{"agent-daemon"},
 	},
 	{
@@ -1091,7 +1091,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "service-scope-pairs-twice",
 		Breaks: "a wildcard rule's scope lists each pair within its service once",
-		Edits:  []Edit{{cpEdges, "case j == i || j < i && y.Service == s.service:", "case j == i:"}},
+		Edits:  []Edit{{cpEdges, "if j <= i && (s.service == \"\" || y.Service == s.service) {", "if j <= i && s.service == \"\" {"}},
 		Catch:  []string{"cp"},
 	},
 	{
@@ -1145,7 +1145,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "own-name-unset",
 		Breaks: "a member's own state carries its name",
-		Edits:  []Edit{{compileGo, "Name:       memberName(x, services),", ""}},
+		Edits:  []Edit{{compileGo, "Name:        memberName(x, services),", ""}},
 		Catch:  []string{"cp", "sim", "e2e"},
 	},
 	{

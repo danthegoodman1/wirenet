@@ -81,8 +81,18 @@ func (c *Core) target(now time.Time, st *nsState, n *api.NetworkState, x *api.In
 	}
 	st.awaiting = nil
 	var reverse []model.InterfaceID
-	if x.State == api.Live {
+	servingDrain := x.State == api.Released && now.Before(x.DrainUntil)
+	if servingDrain {
+		t.nextDrain = x.DrainUntil
+	}
+	if x.State == api.Live || servingDrain {
 		for _, p := range x.Peers {
+			if servingDrain {
+				// A drain may keep an installed peer but never add one.
+				if _, held := st.peers[p.PublicKey]; !held {
+					continue
+				}
+			}
 			if p.Draining {
 				draining[p.PublicKey] = true
 				seen, ok := st.drain[p.PublicKey]
@@ -95,6 +105,9 @@ func (c *Core) target(now time.Time, st *nsState, n *api.NetworkState, x *api.In
 					grace = 0
 				}
 				end := seen.Add(grace)
+				if p.DrainUntil != nil && grace > 0 {
+					end = *p.DrainUntil
+				}
 				if !now.Before(end) {
 					continue
 				}
@@ -108,7 +121,7 @@ func (c *Core) target(now time.Time, st *nsState, n *api.NetworkState, x *api.In
 			}
 			tp := c.tpeer(x.ID, p)
 			switch {
-			case p.Draining:
+			case p.Draining || servingDrain:
 			case p.Loopback != 0:
 				// Both waits start while the peer is new; a session can
 				// form only once the other device holds this one.
@@ -350,11 +363,16 @@ func (c *Core) tpeer(self model.InterfaceID, p api.Peer) tpeer {
 		tp.accept = []netip.AddrPort{tp.endpoint}
 		return tp
 	}
-	for _, rp := range p.Relays {
-		tp.accept = append(tp.accept, rp.Send)
-	}
-	if rp, ok := c.edgeRelay(self, p); ok {
-		tp.endpoint = rp.Send
+	if best, ok := c.edgeRelay(self, p); ok {
+		tp.endpoint = best.Send
+		// When every path is down, preserve roaming until a path returns.
+		h := c.relays[best.Relay]
+		allDown := h != nil && !h.up
+		for _, rp := range p.Relays {
+			if health := c.relays[rp.Relay]; allDown || health == nil || health.up {
+				tp.accept = append(tp.accept, rp.Send)
+			}
+		}
 	}
 	return tp
 }
@@ -463,7 +481,7 @@ func (c *Core) rules(n *api.NetworkState, x *api.Interface, peers []tpeer) *nft.
 		if f == nft.IPv4 {
 			prefix = n.Prefix4
 		}
-		if !prefix.IsValid() || x.State != api.Live {
+		if !prefix.IsValid() || (x.State != api.Live && x.DrainUntil.IsZero()) {
 			continue
 		}
 		set := nft.Set{Name: nft.OpenSetName(f), Family: f}

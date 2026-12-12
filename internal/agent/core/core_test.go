@@ -43,7 +43,7 @@ func state(rev uint64, relays []api.RelayRef, peers ...api.Peer) api.StateUpdate
 }
 
 // drive carries out the core's actions once: batches complete with the
-// error fail returns, observations find the namespace gone, and probes to
+// error fail returns, observations read the current ready device or find a lost one, and probes to
 // relays in up are answered. It returns the batches it ran.
 func drive(c *Core, now time.Time, fail func(RunBatch) error, up ...model.RelayID) []RunBatch {
 	var ran []RunBatch
@@ -57,7 +57,16 @@ func drive(c *Core, now time.Time, fail func(RunBatch) error, up ...model.RelayI
 				c.BatchDone(now, a.Namespace, a.ID, len(a.Ops), nil)
 			}
 		case Observe:
-			c.Observed(now, kernel.Namespace{Name: a.Namespace}, kernel.ErrNoNamespace)
+			st := c.ns[a.Namespace]
+			if i := c.ifaces[st.iface]; i != nil && i.phase == ready && st.device {
+				dev := kernel.Device{Name: c.cfg.Device, PublicKey: i.pub, HasKey: true, ListenPort: i.port}
+				for _, p := range st.peers {
+					dev.Peers = append(dev.Peers, p)
+				}
+				c.Observed(now, kernel.Namespace{Name: a.Namespace, Devices: []kernel.Device{dev}}, nil)
+			} else {
+				c.Observed(now, kernel.Namespace{Name: a.Namespace}, kernel.ErrNoNamespace)
+			}
 		case SendProbe:
 			if slices.Contains(up, a.Relay) {
 				c.ProbeReply(now, a.Relay, a.Nonce)
@@ -1694,7 +1703,232 @@ func TestAnAttachAsksForItsMemberAndAnswersWithItsName(t *testing.T) {
 		t.Fatalf("after a restart, attaching the workload as another member: %+v", other)
 	}
 	a.Member = "etcd-1"
+	if early := answers(5, a); len(early) != 1 || early[0].Err == nil {
+		t.Fatal("success before first poll")
+	}
+	n := client(3, e.Interface, e.PublicKey)
+	n.Interfaces[0].ServiceName = "etcd"
+	n.Interfaces[0].Name = "etcd-1.etcd"
+	if err := r.State(now, api.StateUpdate{Host: "h1", Generation: 3, Networks: []api.NetworkState{n}, Present: []api.NetworkRef{{Network: n.Network, Revision: n.Revision}}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drive(r, now, succeed)
+	}
 	if same := answers(5, a); len(same) != 1 || same[0].Err != nil || same[0].Interface.Interface != e.Interface {
 		t.Fatalf("after a restart, attaching the workload as its member: %+v", same)
+	}
+}
+
+func TestReadRetryPrecedesRevocation(t *testing.T) {
+	c, now := adopted(t)
+	if err := c.State(now, state(1, []api.RelayRef{relayRef}, backend("if-b", peer, "fd00::6"))); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	c.RegistrationAcked(now, 40000, relayAt, c.counter)
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	const name = "wirenet-a"
+	st := c.ns[name]
+	ns := kernel.Namespace{Name: name, Devices: []kernel.Device{{Name: c.cfg.Device, PublicKey: self, HasKey: true, ListenPort: 40000, Peers: []kernel.Peer{st.peers[peer]}}}}
+	if len(c.Settled()) != 1 || len(st.peers) != 1 {
+		t.Fatal(c.Pending())
+	}
+	now = now.Add(c.cfg.ResyncEvery)
+	c.Tick(now)
+	check := func(want int) {
+		t.Helper()
+		count := 0
+		for _, a := range c.Actions(now) {
+			switch a.(type) {
+			case Observe:
+				count++
+			case RunBatch:
+				t.Fatal("write before read completed")
+			}
+		}
+		if count != want {
+			t.Fatalf("got %d reads, want %d: %v", count, want, c.Pending())
+		}
+	}
+	check(1)
+	if err := c.State(now, state(2, nil)); err != nil {
+		t.Fatal(err)
+	}
+	for _, wait := range []time.Duration{c.cfg.RetryMin, 2 * c.cfg.RetryMin} {
+		c.Observed(now, kernel.Namespace{Name: name}, errors.New("transient"))
+		if next := c.NextWake(now); !next.Equal(now.Add(wait)) {
+			t.Fatalf("wake in %v, want %v", next.Sub(now), wait)
+		}
+		check(0)
+		now = now.Add(wait)
+		c.Tick(now)
+		check(1)
+		check(0)
+	}
+	c.Observed(now, ns, nil)
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	if len(st.peers) != 0 || len(c.Settled()) != 1 {
+		t.Fatalf("revocation stalled: %v", c.Pending())
+	}
+}
+
+func TestReadRetryDuringDetach(t *testing.T) {
+	c, now := adopted(t)
+	c.Detach(now, 1, "if-a")
+	drive(c, now, func(RunBatch) error { return errors.New("partial delete") })
+	for _, a := range c.Actions(now) {
+		if o, ok := a.(Observe); ok {
+			c.Observed(now, kernel.Namespace{Name: o.Namespace}, errors.New("transient"))
+		}
+	}
+	now = now.Add(c.cfg.RetryMax)
+	c.Tick(now)
+	drive(c, now, succeed) // The retry finds the namespace gone.
+	for _, a := range c.Actions(now) {
+		if r, ok := a.(Reply); ok && r.Request == 1 && r.Err == nil {
+			return
+		}
+	}
+	t.Fatal(c.Pending())
+}
+
+func TestSupersededAttachCannotAnswerReady(t *testing.T) {
+	c, now := New(DefaultConfig("h1"), prng.New(1)), time.Unix(1000, 0)
+	c.Start(now, nil, kernel.Snapshot{})
+	c.Attach(now, 1, api.LocalAttach{Name: "web", Network: "n", Service: "web"})
+	for range 10 {
+		for _, action := range c.Actions(now) {
+			switch a := action.(type) {
+			case RunBatch:
+				c.BatchDone(now, a.Namespace, a.ID, len(a.Ops), nil)
+			case CallAttach:
+				if err := c.State(now, api.StateUpdate{Host: "h1", Generation: 4, Present: []api.NetworkRef{}}); err != nil {
+					t.Fatal(err)
+				}
+				id := a.Request.Interface
+				c.AttachDone(now, id, &api.AttachResponse{Interface: id, State: client(3, id, a.Request.PublicKey)}, nil)
+			case Reply:
+				if !errors.Is(a.Err, ErrAttachFailed) || a.Interface.Ready {
+					t.Fatalf("stale reply: %+v", a)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("no reply")
+}
+
+func TestAdoptedWorkloadChecksItsBinding(t *testing.T) {
+	c, now := adopted(t)
+	a := api.LocalAttach{Name: "w", Network: "net-1", Service: "svc-1"}
+	check := func(req api.LocalAttach, success bool) {
+		t.Helper()
+		c.Attach(now, 1, req)
+		for _, action := range c.Actions(now) {
+			if r, ok := action.(Reply); ok {
+				if (r.Err == nil) != success || r.Interface.Ready != success {
+					t.Fatalf("%+v answered %+v", req, r)
+				}
+				return
+			}
+		}
+		t.Fatal("no reply")
+	}
+	check(a, false)
+	if err := c.State(now, state(1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	check(a, true)
+	for _, bad := range []api.LocalAttach{{Name: "w", Network: "n", Service: "another"}, {Name: "w", Network: "other", Service: "svc-1"}, {Name: "w", Network: "n", Service: "svc-1", Kind: api.Gateway}} {
+		check(bad, false)
+	}
+}
+
+func TestResolverResultCannotReviveRevokedAttach(t *testing.T) {
+	c, now := New(DefaultConfig("h1"), prng.New(1)), time.Unix(1000, 0)
+	c.EnableResolver()
+	c.Start(now, nil, kernel.Snapshot{})
+	i, run := attaching(t, c, now)
+	_, waiting := c.ResolverZones()
+	if len(waiting) != 1 {
+		t.Fatalf("resolver waits: %v", waiting)
+	}
+	if err := c.State(now, api.StateUpdate{Host: "h1", Generation: 4, Present: []api.NetworkRef{}}); err != nil {
+		t.Fatal(err)
+	}
+	c.ResolverDone(waiting[0], nil)
+	var replies []Reply
+	for range 5 {
+		replies = append(replies, run(now)...)
+	}
+	if len(replies) != 1 || !errors.Is(replies[0].Err, ErrAttachFailed) || !i.tornDown {
+		t.Fatalf("reply after loss: %+v, %v", replies, c.Pending())
+	}
+}
+
+func TestFailedRelayLosesEvenRoamedEndpoints(t *testing.T) {
+	c, now := spread(t, 1, "r1", "r2")
+	step := func(up ...model.RelayID) {
+		for range 10 {
+			now = now.Add(c.cfg.ProbeEvery)
+			c.Tick(now)
+			drive(c, now, succeed, up...)
+		}
+	}
+	step("r1", "r2")
+	chosen := relayOf(c, 1)[0]
+	st := c.ns["wirenet-0"]
+	p := st.peers[model.Key{100}]
+	p.Endpoint = ap("192.0.2.2:7000")
+	if chosen == "r2" {
+		p.Endpoint = ap("192.0.2.1:7000")
+	}
+	report := func() {
+		c.Observed(now, kernel.Namespace{Name: "wirenet-0", Devices: []kernel.Device{{Name: c.cfg.Device, PublicKey: model.Key{20}, HasKey: true, ListenPort: 40000, Peers: []kernel.Peer{p}}}}, nil)
+	}
+	report()
+	step("r1", "r2")
+	roamed := relayOf(c, 1)[0]
+	step(chosen)
+	after := relayOf(c, 1)[0]
+	report()
+	step(chosen)
+
+	if chosen == roamed || after != chosen || relayOf(c, 1)[0] != chosen {
+		t.Fatalf("choice %s, healthy roam %s, failed over to %s", chosen, roamed, after)
+	}
+}
+
+func TestRegistrationCounterSkipsReservedBlocksAfterRestart(t *testing.T) {
+	c, now := adopted(t)
+	for range 100 {
+		c.nextCounter(now)
+	}
+	var floor uint64
+	for _, a := range c.Actions(now) {
+		if reserve, ok := a.(ReserveCounters); ok {
+			if floor != 0 {
+				t.Fatal("reserved for every packet")
+			}
+			floor = reserve.Through
+		}
+	}
+	if floor < c.counter {
+		t.Fatal("no durable block requested")
+	}
+	r, _ := adopted(t)
+	r.RestoreCounter(floor)
+	if v := r.nextCounter(now.Add(-time.Hour)); v <= floor {
+		t.Fatalf("counter %d reused after %d", v, floor)
 	}
 }

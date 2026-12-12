@@ -3,6 +3,7 @@
 package cp
 
 import (
+	"container/list"
 	"fmt"
 	"slices"
 
@@ -171,53 +172,61 @@ func RelayState(tx store.ReadTx, relay model.RelayID) (api.RelayState, error) {
 	if err != nil {
 		return api.RelayState{}, notFound(err, "relay "+string(relay))
 	}
-	edges, err := tx.RelayEdges(relay)
+	return RelayTable(tx, r)
+}
+
+// RelayTable reads ports for a relay already read in this transaction.
+func RelayTable(tx store.ReadTx, r store.Relay) (api.RelayState, error) {
+	edges, err := tx.RelayEdges(r.ID)
 	if err != nil {
 		return api.RelayState{}, err
 	}
 	return compile.Relay(r, edges, r.Revision), nil
 }
 
-// LRU is a deterministic cache holding a bounded number of compiled
-// networks, evicting the least recently used.
+// LRU holds at most one immutable compilation per network. The caller
+// serializes access but readers may finish compiling out of revision order.
 type LRU struct {
 	cap     int
-	entries map[lruKey]Compiled
-	order   []lruKey
+	entries map[model.NetworkID]*list.Element
+	order   list.List
 }
 
-type lruKey struct {
-	net model.NetworkID
-	rev uint64
+type compilation struct {
+	net   model.NetworkID
+	rev   uint64
+	state Compiled
 }
 
 // NewLRU returns a cache holding up to capacity networks.
 func NewLRU(capacity int) *LRU {
-	return &LRU{cap: capacity, entries: map[lruKey]Compiled{}}
+	return &LRU{cap: capacity, entries: map[model.NetworkID]*list.Element{}}
 }
 
 func (l *LRU) Get(net model.NetworkID, rev uint64) (Compiled, bool) {
-	k := lruKey{net, rev}
-	c, ok := l.entries[k]
-	if ok {
-		l.touch(k)
+	e := l.entries[net]
+	if e == nil || e.Value.(compilation).rev != rev {
+		return nil, false
 	}
-	return c, ok
+	l.order.MoveToFront(e)
+	return e.Value.(compilation).state, true
 }
 
 func (l *LRU) Put(net model.NetworkID, rev uint64, c Compiled) {
-	k := lruKey{net, rev}
-	if _, ok := l.entries[k]; !ok && len(l.entries) >= l.cap && len(l.order) > 0 {
-		delete(l.entries, l.order[0])
-		l.order = l.order[1:]
+	if l.cap <= 0 {
+		return
 	}
-	l.entries[k] = c
-	l.touch(k)
-}
-
-func (l *LRU) touch(k lruKey) {
-	if i := slices.Index(l.order, k); i >= 0 {
-		l.order = slices.Delete(l.order, i, i+1)
+	if e := l.entries[net]; e != nil {
+		if rev < e.Value.(compilation).rev {
+			return
+		}
+		e.Value = compilation{net, rev, c}
+		l.order.MoveToFront(e)
+		return
 	}
-	l.order = append(l.order, k)
+	if len(l.entries) == l.cap {
+		old := l.order.Remove(l.order.Back()).(compilation)
+		delete(l.entries, old.net)
+	}
+	l.entries[net] = l.order.PushFront(compilation{net, rev, c})
 }

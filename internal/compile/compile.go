@@ -160,6 +160,48 @@ func Pair(x, y model.InterfaceID) (model.InterfaceID, model.InterfaceID) {
 	return y, x
 }
 
+// Neighbors indexes the connected, agent-built interfaces a service
+// can peer with. Each result contains indices in original interface order
+// and may include the caller itself. A gateway can also originate traffic
+// for devices it fronts, so only those callers need a full policy scan.
+func (l Links) Neighbors(ifaces []store.Interface) func(store.Interface) []int {
+	adjacent := map[model.ServiceID][]model.ServiceID{}
+	for _, pair := range slices.SortedFunc(maps.Keys(l.adj), func(a, b [2]model.ServiceID) int {
+		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]))
+	}) {
+		x, y := pair[0], pair[1]
+		adjacent[x] = append(adjacent[x], y)
+		adjacent[y] = append(adjacent[y], x)
+	}
+	byService := map[model.ServiceID][]int{}
+	add := func(svc model.ServiceID, i int) {
+		for _, src := range adjacent[svc] {
+			ids := byService[src]
+			if len(ids) == 0 || ids[len(ids)-1] != i {
+				byService[src] = append(ids, i)
+			}
+		}
+	}
+	for i, y := range ifaces {
+		add(y.Service, i)
+		for _, d := range l.devices[y.ID] {
+			add(d.Service, i)
+		}
+	}
+	return func(x store.Interface) []int {
+		if len(l.devices[x.ID]) == 0 {
+			return byService[x.Service]
+		}
+		var ids []int
+		for i, y := range ifaces {
+			if l.Connects(x, y) {
+				ids = append(ids, i)
+			}
+		}
+		return ids
+	}
+}
+
 // Network compiles each host's state for the snapshot's network.
 func Network(s Snapshot) map[model.HostID]api.NetworkState {
 	services := map[model.ServiceID]store.Service{}
@@ -193,10 +235,11 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 		}
 		refs = append(refs, api.RelayRef{Relay: id, Probe: netip.AddrPortFrom(r.Addresses[0].Advertised, r.ProbePort)})
 	}
-	connected := slices.DeleteFunc(slices.Clone(s.Interfaces), func(i store.Interface) bool { return !Connected(i) })
+	connected := slices.DeleteFunc(slices.Clone(s.Interfaces), func(i store.Interface) bool { return !Connected(i) || !Built(i) })
+	neighbors := links.Neighbors(connected)
 	backends := map[model.ServiceID][]api.Backend{}
 	for _, i := range connected {
-		if i.State == api.Live && i.Kind != api.Device {
+		if i.State == api.Live {
 			backends[i.Service] = append(backends[i.Service], api.Backend{
 				Interface: i.ID, Addr6: i.Addr6, Addr4: i.Addr4, Name: memberName(i, services),
 			})
@@ -224,19 +267,29 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 			reached[x.Host] = map[model.ServiceID]bool{}
 		}
 		iface := api.Interface{
-			ID:         x.ID,
-			Service:    x.Service,
-			Kind:       x.Kind,
-			PublicKey:  x.PublicKey,
-			Addr6:      x.Addr6,
-			Addr4:      x.Addr4,
-			ListenPort: x.ListenPort,
-			State:      x.State,
-			Name:       memberName(x, services),
+			ServiceName: services[x.Service].Name,
+			ID:          x.ID,
+			Service:     x.Service,
+			Kind:        x.Kind,
+			PublicKey:   x.PublicKey,
+			Addr6:       x.Addr6,
+			Addr4:       x.Addr4,
+			ListenPort:  x.ListenPort,
+			State:       x.State,
+			Name:        memberName(x, services),
 		}
-		if x.State == api.Live {
-			for _, y := range connected {
-				if y.ID == x.ID || y.Kind == api.Device || !links.Connects(x, y) {
+		// A released workload can still be running. Retain only its
+		// return paths. No reach, inbound grants or service membership.
+		if x.State == api.Released && !x.Drained && x.Kind == api.Workload && services[x.Service].Mode != api.Cutover {
+			iface.DrainUntil = x.DrainUntil
+		}
+		if x.State == api.Live || !iface.DrainUntil.IsZero() {
+			for _, j := range neighbors(x) {
+				y := connected[j]
+				if y.State == api.Released && services[y.Service].Mode == api.Cutover {
+					continue
+				}
+				if y.ID == x.ID {
 					continue
 				}
 				if p, ok := peer(x, y, links, edges, relays, s.Network.Relays); ok {
@@ -244,6 +297,8 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 					iface.Peers = append(iface.Peers, p)
 				}
 			}
+		}
+		if x.State == api.Live {
 			// A gateway peers with its development machines, reaches what
 			// they may reach, and answers their names.
 			fronted := map[model.ServiceID]bool{}
@@ -355,6 +410,10 @@ func peer(x, y store.Interface, links Links, edges map[[2]model.InterfaceID]stor
 		Allowed:   []netip.Prefix{netip.PrefixFrom(y.Addr6, 128)},
 		Draining:  y.State == api.Released,
 	}
+	if p.Draining && !y.DrainUntil.IsZero() {
+		until := y.DrainUntil
+		p.DrainUntil = &until
+	}
 	if x.Addr4.IsValid() && y.Addr4.IsValid() {
 		p.Allowed = append(p.Allowed, netip.PrefixFrom(y.Addr4, 32))
 	}
@@ -388,7 +447,9 @@ func peer(x, y store.Interface, links Links, edges map[[2]model.InterfaceID]stor
 			p.Relays = append(p.Relays, api.RelayPath{Relay: id, Send: netip.AddrPortFrom(adv, port)})
 		}
 	}
-	return p, true
+	// Older stores may contain edges without a usable relay. Never
+	// advertise a peer that cannot be routed.
+	return p, len(p.Relays) > 0
 }
 
 func advertised(r store.Relay, local netip.Addr) (netip.Addr, bool) {

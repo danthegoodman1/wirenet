@@ -11,6 +11,7 @@ import (
 	crand "crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/netip"
@@ -499,6 +500,91 @@ func TestTrafficFailsOverWhenItsRelayDies(t *testing.T) {
 	}
 }
 
+// The configured relay can remain healthy while both kernels have roamed
+// to the other one. Leave the server silent until the existing client's
+// echo gets through, so reverse traffic cannot repair a stuck endpoint.
+func TestRoamedConnectionFailsOver(t *testing.T) {
+	l := newLab(t, "e2ero", fastClocks...)
+	ctx := context.Background()
+	preferred := must(l.AddRelay(ctx, "r1"))
+	alternate := must(l.AddRelay(ctx, "r2"))
+	h1 := must(l.AddHost(ctx, "h1"))
+	h2 := must(l.AddHost(ctx, "h2"))
+	svc := webDB(t, l, preferred, alternate)
+	db := must(h2.Attach(ctx, "db-1", "prod", "db"))
+	ln := must(lab.ServeEcho(db.Namespace, netip.AddrPortFrom(db.Addr6, 5432), "ok"))
+	defer ln.Close()
+	web := must(h1.Attach(ctx, "web-1", "prod", "web"))
+	address := netip.AddrPortFrom(svc.Addr6, 5432)
+	if _, err := lab.DialUntil(web.Namespace, address, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	var c net.Conn
+	if err := lab.InNS(web.Namespace, func() error {
+		var err error
+		c, err = net.DialTimeout("tcp", address.String(), time.Second)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(c, greet[:]); err != nil || string(greet[:]) != "ok" {
+		t.Fatal(greet, err)
+	}
+	endpoint := func(ns string) (string, netip.AddrPort) {
+		t.Helper()
+		b, err := exec.Command("ip", "netns", "exec", ns, "wg", "show", "wirenet0", "endpoints").Output()
+		fields := strings.Fields(string(b))
+		if err != nil || len(fields) != 2 {
+			t.Fatalf("one peer in %s: %s %v", ns, b, err)
+		}
+		return fields[0], must(netip.ParseAddrPort(fields[1]))
+	}
+	key, current := endpoint(web.Namespace)
+	if current.Addr() == alternate.Addr {
+		preferred, alternate = alternate, preferred
+	}
+	if current.Addr() != preferred.Addr {
+		t.Fatalf("unexpected carrier %v", current)
+	}
+	// One edge on two fresh relays with identical port ranges. Both
+	// allocate the first two ports in the same direction order.
+	target := netip.AddrPortFrom(alternate.Addr, current.Port())
+	if err := lab.Exec(web.Namespace, "wg", "set", "wirenet0", "peer", key, "endpoint", target.String()); err != nil {
+		t.Fatal(err)
+	}
+	echo := func() {
+		t.Helper()
+		if err := c.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.Write([]byte("hi")); err != nil {
+			t.Fatal(err)
+		}
+		var got [2]byte
+		if _, err := io.ReadFull(c, got[:]); err != nil || string(got[:]) != "hi" {
+			t.Fatalf("echo %q: %v", got, err)
+		}
+	}
+	echo()
+	for _, ns := range []string{web.Namespace, db.Namespace} {
+		if _, ep := endpoint(ns); ep.Addr() != alternate.Addr {
+			t.Fatalf("%s did not roam: %v", ns, ep)
+		}
+	}
+	alternate.Kill()
+	start := time.Now()
+	echo()
+	t.Logf("established connection recovered in %v", time.Since(start))
+	if _, ep := endpoint(web.Namespace); ep.Addr() != preferred.Addr {
+		t.Fatalf("still using %v", ep)
+	}
+}
+
 func TestANetworksEdgesSpreadOverItsRelays(t *testing.T) {
 	l := newLab(t, "e2en", fastClocks...)
 	ctx := context.Background()
@@ -610,43 +696,99 @@ func TestCoLocatedInterfacesPeerOverTheHostLoopback(t *testing.T) {
 }
 
 func TestAReplacedBackendKeepsItsConnectionsUntilTheGracePeriodEnds(t *testing.T) {
-	l := newLab(t, "e2ef", fastClocks...)
-	ctx := context.Background()
-	relay := must(l.AddRelay(ctx, "r1"))
-	h1 := must(l.AddHost(ctx, "h1"))
-	h2 := must(l.AddHost(ctx, "h2"))
-	svc := webDB(t, l, relay)
-	old := attachDB(t, h2, "db-old")
-	web := must(h1.Attach(ctx, "web-1", "prod", "web"))
-	dbAddr := netip.AddrPortFrom(svc.Addr6, 5432)
-	if _, err := lab.DialUntil(web.Namespace, dbAddr, 20*time.Second); err != nil {
-		t.Fatal(err)
-	}
-	var held net.Conn
-	if err := lab.InNS(web.Namespace, func() error {
-		var err error
-		held, err = net.DialTimeout("tcp", dbAddr.String(), 2*time.Second)
-		return err
-	}); err != nil {
-		t.Fatal(err)
-	}
-	defer held.Close()
-	attachDB(t, h2, "db-new")
-	must(h2.Detach(ctx, old.Interface))
-	// New connections reach the new backend.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		got, err := lab.Dial(web.Namespace, dbAddr, time.Second)
-		if err == nil && got == "db-new" {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("new connections still reach %q (%v)", got, err)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	if _, err := held.Write([]byte("still there")); err != nil {
-		t.Fatalf("the held connection broke before the grace period ended: %v", err)
+	for _, local := range []bool{false, true} {
+		t.Run(fmt.Sprintf("local=%t", local), func(t *testing.T) {
+			l := newLab(t, "e2ef", fastClocks...)
+			ctx := context.Background()
+			relay := must(l.AddRelay(ctx, "r1"))
+			h1 := must(l.AddHost(ctx, "h1"))
+			h2 := h1
+			if !local {
+				h2 = must(l.AddHost(ctx, "h2"))
+			}
+			must(l.Admin.CreateNetwork(ctx, api.CreateNetwork{Name: "prod", Relays: []model.RelayID{relay.ID}, Prefix4: netip.MustParsePrefix("10.42.0.0/16")}))
+			must(l.Admin.CreateService(ctx, "prod", api.CreateService{Name: "web", IPv4: true}))
+			svc := must(l.Admin.CreateService(ctx, "prod", api.CreateService{Name: "db", IPv4: true}))
+			must(l.Admin.CreateRule(ctx, "prod", api.CreateRule{From: "web", To: "db", Proto: model.TCP, Ports: model.PortRange{Lo: 5432, Hi: 5432}}))
+			old := must(h2.Attach(ctx, "db-old", "prod", "db"))
+			web := must(h1.Attach(ctx, "web", "prod", "web"))
+			var held []net.Conn
+			for _, pair := range [][2]netip.Addr{{old.Addr6, svc.Addr6}, {old.Addr4, svc.Addr4}} {
+				ln := must(lab.ServeEcho(old.Namespace, netip.AddrPortFrom(pair[0], 5432), "old"))
+				defer ln.Close()
+				addr := netip.AddrPortFrom(pair[1], 5432)
+				if _, err := lab.DialUntil(web.Namespace, addr, 10*time.Second); err != nil {
+					t.Fatal(err)
+				}
+				var c net.Conn
+				if err := lab.InNS(web.Namespace, func() error {
+					var err error
+					c, err = net.DialTimeout("tcp", addr.String(), time.Second)
+					return err
+				}); err != nil {
+					t.Fatal(err)
+				}
+				defer c.Close()
+				if err := c.SetDeadline(time.Now().Add(10 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				var greet [3]byte
+				if _, err := io.ReadFull(c, greet[:]); err != nil || string(greet[:]) != "old" {
+					t.Fatal(greet, err)
+				}
+				held = append(held, c)
+			}
+			replacement := must(h2.Attach(ctx, "db-new", "prod", "db"))
+			for _, a := range []netip.Addr{replacement.Addr6, replacement.Addr4} {
+				defer must(lab.Serve(replacement.Namespace, netip.AddrPortFrom(a, 5432), "new")).Close()
+			}
+			result := must(h2.Local.Quiesce(ctx, old.Interface))
+			if again := must(h2.Local.Quiesce(ctx, old.Interface)); !again.Until.Equal(result.Until) {
+				t.Fatal("retry moved deadline")
+			}
+			if err := h2.Restart(); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range []netip.Addr{svc.Addr6, svc.Addr4} {
+				addr := netip.AddrPortFrom(a, 5432)
+				for {
+					got, err := lab.Dial(web.Namespace, addr, 250*time.Millisecond)
+					if err == nil && got == "new" {
+						break
+					}
+					if time.Now().After(result.Until) {
+						t.Fatalf("no replacement: %q %v", got, err)
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+			}
+			// Writing alone can succeed on a broken connection. Require an echo
+			// from the original process through both families.
+			for _, c := range held {
+				if _, err := io.WriteString(c, "ping"); err != nil {
+					t.Fatal(err)
+				}
+				var buf [4]byte
+				if _, err := io.ReadFull(c, buf[:]); err != nil || string(buf[:]) != "ping" {
+					t.Fatalf("lost draining connection: %q %v", buf, err)
+				}
+			}
+			for _, a := range []netip.Addr{old.Addr6, old.Addr4} {
+				mustNotReach(t, web.Namespace, netip.AddrPortFrom(a, 5432), "quiesced address")
+			}
+			for _, c := range held {
+				if err := c.SetReadDeadline(result.Until.Add(4 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := c.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("socket survived drain: %v", err)
+				}
+			}
+			must(h2.Detach(ctx, old.Interface))
+			if slices.Contains(h2.Namespaces(), old.Namespace) {
+				t.Fatal("final detach left the namespace")
+			}
+		})
 	}
 }
 

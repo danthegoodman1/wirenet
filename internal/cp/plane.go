@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -775,7 +776,11 @@ func (p *Plane) Attach(tx store.Tx, now time.Time, host model.HostID, req api.At
 	if err := tx.PutInterface(iface); err != nil {
 		return store.Interface{}, "", err
 	}
-	held, err := p.reconcileEdges(tx, now, &n, interfaceScope(iface.ID))
+	sc := interfaceScope(iface.ID)
+	if replaced == "" {
+		sc.addingTo = svc.ID
+	}
+	held, err := p.reconcileEdges(tx, now, &n, sc)
 	if err != nil {
 		return store.Interface{}, "", err
 	}
@@ -906,6 +911,42 @@ func DeviceConfig(tx store.ReadTx, id model.InterfaceID) (api.DeviceConfig, erro
 	return c, nil
 }
 
+// Quiesce releases a running workload. The host retains its namespace for
+// established traffic until final detach. A retry never extends the drain.
+func (p *Plane) Quiesce(tx store.Tx, now time.Time, host model.HostID, id model.InterfaceID) (api.Drain, error) {
+	i, err := tx.Interface(id)
+	if err != nil {
+		return api.Drain{}, notFound(err, "interface "+string(id))
+	}
+	if i.Host != host || i.Kind != api.Workload {
+		return api.Drain{}, notFound(store.ErrNotFound, "interface "+string(id))
+	}
+	if i.State == api.Revoked {
+		return api.Drain{}, apiErr(api.CodeConflict, "interface %s is revoked", id)
+	}
+	if i.State == api.Live {
+		svc, err := tx.Service(i.Service)
+		if err != nil {
+			return api.Drain{}, err
+		}
+		i.State, i.Ended = api.Released, now
+		i.Drained = svc.Mode == api.Cutover
+		i.DrainUntil = now
+		if !i.Drained {
+			i.DrainUntil = now.Add(p.Config.DrainGrace)
+		}
+		// Match PostgreSQL precision so a retry returns the same instant.
+		i.DrainUntil = i.DrainUntil.Truncate(time.Microsecond)
+		if _, err := p.end(tx, now, i, i.Drained); err != nil {
+			return api.Drain{}, err
+		}
+	}
+	if i.DrainUntil.IsZero() {
+		return api.Drain{}, apiErr(api.CodeConflict, "interface %s already detached", id)
+	}
+	return api.Drain{Interface: id, Until: i.DrainUntil}, nil
+}
+
 // Release ends a host's interfaces as a planned removal: peers drain them
 // over the grace period. Releasing an interface already ended, or one the
 // host does not hold, changes nothing. A development machine is not its
@@ -1034,10 +1075,27 @@ func (p *Plane) Renew(tx store.Tx, now time.Time, host model.HostID, ids []model
 // SweepBatch bounds how much one sweep transaction changes.
 const SweepBatch = 64
 
-// Sweep revokes expired leases, ends drains whose grace period has passed,
+// SweepResult describes one committed maintenance transaction.
+type SweepResult struct {
+	Changed int
+	Gap     time.Duration
+}
+
+// Sweep records a heartbeat before considering any lease, even on the
+// second batch or a transaction retry. A store outage can delay either.
+func (p *Plane) Sweep(tx store.Tx, now time.Time) (SweepResult, error) {
+	gap, err := p.Heartbeat(tx, now)
+	if err != nil {
+		return SweepResult{}, err
+	}
+	n, err := p.sweep(tx, now)
+	return SweepResult{Changed: n, Gap: gap}, err
+}
+
+// sweep revokes expired leases, ends drains whose grace period has passed,
 // and deletes interfaces past retention. It reports how many interfaces it
 // changed; a caller sweeps again while that is SweepBatch.
-func (p *Plane) Sweep(tx store.Tx, now time.Time) (int, error) {
+func (p *Plane) sweep(tx store.Tx, now time.Time) (int, error) {
 	changed := 0
 	resumes, err := metaTime(tx, metaExpiryResumes)
 	if err != nil {
@@ -1058,32 +1116,14 @@ func (p *Plane) Sweep(tx store.Tx, now time.Time) (int, error) {
 	if changed >= SweepBatch {
 		return changed, nil
 	}
-	draining, err := tx.Undrained(now.Add(-p.Config.DrainGrace), SweepBatch-changed)
+	draining, err := tx.Undrained(now.Add(-p.Config.DrainGrace), now, SweepBatch-changed)
 	if err != nil {
 		return 0, err
 	}
-	for _, i := range draining {
-		i.Drained = true
-		if err := tx.PutInterface(i); err != nil {
-			return 0, err
-		}
-		if i.Addr4.IsValid() {
-			if err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {
-				return 0, err
-			}
-		}
-		n, err := tx.Network(i.Network)
-		if err != nil {
-			return 0, err
-		}
-		if _, err := p.reconcileEdges(tx, now, &n, edgeScope(i)); err != nil {
-			return 0, err
-		}
-		if err := bump(tx, now, &n, i.Host); err != nil {
-			return 0, err
-		}
-		changed++
+	if err := finishDrains(tx, now, draining); err != nil {
+		return 0, err
 	}
+	changed += len(draining)
 	if changed >= SweepBatch {
 		return changed, nil
 	}
@@ -1113,6 +1153,59 @@ func (p *Plane) Sweep(tx store.Tx, now time.Time) (int, error) {
 		changed++
 	}
 	return changed, nil
+}
+
+// finishDrains can only remove edges. The interfaces already left service
+// membership, and a gateway already revoked its devices on release. Scan
+// each affected network's edges once, including dormant ones, and publish
+// the change to every affected host and relay in this same transaction.
+func finishDrains(tx store.Tx, now time.Time, draining []store.Interface) error {
+	if len(draining) == 0 {
+		return nil
+	}
+	ended := make(map[model.InterfaceID]bool, len(draining))
+	hosts := map[model.NetworkID][]model.HostID{}
+	for _, i := range draining {
+		i.Drained = true
+		if err := tx.PutInterface(i); err != nil {
+			return err
+		}
+		if i.Addr4.IsValid() {
+			if err := tx.PutReleased4(store.Released4{Network: i.Network, Addr: i.Addr4, At: now}); err != nil {
+				return err
+			}
+		}
+		ended[i.ID] = true
+		hosts[i.Network] = append(hosts[i.Network], i.Host)
+	}
+	var touched []model.RelayID
+	for _, id := range slices.Sorted(maps.Keys(hosts)) {
+		n, err := tx.Network(id)
+		if err != nil {
+			return err
+		}
+		edges, err := tx.Edges(id)
+		if err != nil {
+			return err
+		}
+		for _, e := range edges {
+			if !ended[e.A] && !ended[e.B] {
+				continue
+			}
+			if err := releasePorts(tx, e, now); err != nil {
+				return err
+			}
+			if err := tx.DeleteEdge(id, e.A, e.B); err != nil {
+				return err
+			}
+			touched = append(touched, relayIDs(e)...)
+		}
+		slices.Sort(hosts[id])
+		if err := bump(tx, now, &n, slices.Compact(hosts[id])...); err != nil {
+			return err
+		}
+	}
+	return bumpRelays(tx, touched)
 }
 
 // Boot runs when a control plane starts. Leases could not be renewed while

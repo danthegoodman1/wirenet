@@ -735,7 +735,7 @@ func TestExpiryWaitsOutTheControlPlanesDowntime(t *testing.T) {
 			return nil
 		})
 		// An agent that never renews loses its lease once the wait ends.
-		f.update(func(tx store.Tx) error { _, err := f.p.Sweep(tx, f.now.Add(down+time.Second)); return err })
+		f.sweepThrough(f.now.Add(time.Minute), f.now.Add(down+time.Second))
 		f.s.View(context.Background(), func(tx store.ReadTx) error {
 			got, _ := tx.Interface(i.ID)
 			if got.State != api.Revoked {
@@ -755,6 +755,15 @@ func (f *fixture) heartbeat() time.Duration {
 		return err
 	})
 	return gap
+}
+
+// sweepThrough advances a running replica without simulating another outage.
+func (f *fixture) sweepThrough(from, until time.Time) {
+	step := f.p.Config.LeaseTTL / 3
+	for from.Before(until) {
+		from = from.Add(min(step, until.Sub(from)))
+		f.sweep(from)
+	}
 }
 
 func (f *fixture) sweep(at time.Time) {
@@ -798,7 +807,7 @@ func TestExpiryHoldsThroughAStoreOutage(t *testing.T) {
 					t.Fatalf("the first sweep after the outage left the lease %s", st)
 				}
 				// An agent that never renews loses its lease once the hold ends.
-				f.sweep(f.now.Add(gap + time.Second))
+				f.sweepThrough(f.now, f.now.Add(gap+time.Second))
 				if st := f.interfaceState(i.ID); st != api.Revoked {
 					t.Fatalf("the lease is %s after the hold", st)
 				}
@@ -1088,6 +1097,110 @@ func TestStateUpdatesCarryOnlyChangedNetworks(t *testing.T) {
 		b, _ := json.Marshal(again.Networks)
 		if string(a) != string(b) {
 			t.Fatal("a full state and a delta applied to the previous state differ")
+		}
+	})
+}
+
+func TestEveryExpiryBatchChecksTheHeartbeat(t *testing.T) {
+	eachStore(t, func(t *testing.T, f *fixture) {
+		f.network(api.CreateNetwork{Name: "n"})
+		f.service("n", "a", false)
+		i, _ := f.attach("h", "n", "a")
+		other, _ := f.attach("h", "n", "a")
+		f.heartbeat()
+		gap := 2 * f.p.Config.LeaseTTL
+		f.now = f.now.Add(gap)
+		f.sweep(f.now)
+		if f.interfaceState(i.ID) != api.Live {
+			t.Fatal("expired before checking the heartbeat gap")
+		}
+		f.update(func(tx store.Tx) error { return f.p.Revoke(tx, f.now, other.ID) })
+		if f.interfaceState(other.ID) != api.Revoked {
+			t.Fatal("explicit revocation held")
+		}
+	})
+}
+
+func TestRemoteEdgesRequireTransport(t *testing.T) {
+	eachStore(t, func(t *testing.T, f *fixture) {
+		f.network(api.CreateNetwork{Name: "n"})
+		f.service("n", "a", false)
+		f.service("n", "b", false)
+		f.attach("h1", "n", "a")
+		b, _ := f.attach("h2", "n", "b")
+		check := func(err error) {
+			t.Helper()
+			var ae *api.Error
+			if !errors.As(err, &ae) || ae.Code != api.CodeConflict {
+				t.Fatalf("want placement conflict, got %v", err)
+			}
+		}
+		check(f.tryUpdate(func(tx store.Tx) error {
+			_, err := f.p.CreateRule(tx, f.now, Global(), "n", api.CreateRule{From: "a", To: "b", Proto: model.TCP, Ports: model.PortRange{Lo: 42, Hi: 42}})
+			return err
+		}))
+		f.update(func(tx store.Tx) error { return f.p.Revoke(tx, f.now, b.ID) })
+		f.rule("n", "a", "b", model.TCP, 42)
+		f.attach("h1", "n", "b") // Same-host traffic needs no relays.
+		id, _ := model.NewID(model.InterfacePrefix, f.rng)
+		priv, _ := model.NewPrivateKey(f.rng)
+		h := f.host("h3")
+		check(f.tryUpdate(func(tx store.Tx) error {
+			_, _, err := f.p.Attach(tx, f.now, h, api.AttachRequest{Interface: model.InterfaceID(id), Network: "n", Service: "b", PublicKey: priv.Public(), ListenPort: 40005})
+			return err
+		}))
+		if len(f.state("h3").Networks) != 0 {
+			t.Fatal("placement failure left state behind")
+		}
+	})
+}
+
+func TestQuiesceDeadlineAndRevocation(t *testing.T) {
+	eachStore(t, func(t *testing.T, f *fixture) {
+		f.network(api.CreateNetwork{Name: "n"})
+		f.service("n", "a", false)
+		f.service("n", "b", false)
+		f.rule("n", "a", "b", model.TCP, 42)
+		f.attach("h", "n", "a")
+		b, _ := f.member("h", "n", "b", "one", false)
+		other := f.host("other")
+		if err := f.tryUpdate(func(tx store.Tx) error { _, err := f.p.Quiesce(tx, f.now, other, b.ID); return err }); apiCode(err) != api.CodeNotFound {
+			t.Fatalf("foreign host got %v", err)
+		}
+		quiesce := func(i store.Interface) api.Drain {
+			var d api.Drain
+			f.update(func(tx store.Tx) error {
+				var err error
+				d, err = f.p.Quiesce(tx, f.now, i.Host, i.ID)
+				return err
+			})
+			return d
+		}
+		d := quiesce(b)
+		f.now = f.now.Add(time.Second)
+		if !quiesce(b).Until.Equal(d.Until) {
+			t.Fatal("retry extended drain")
+		}
+		n := f.state("h").Networks[0]
+		x, ok := n.Interface(b.ID)
+		if !ok || !x.DrainUntil.Equal(d.Until) || len(x.Peers) != 1 || len(x.Inbound) != 0 || x.Name != "" {
+			t.Fatalf("draining state: %+v", x)
+		}
+		f.member("h", "n", "b", "one", false)
+		f.update(func(tx store.Tx) error { return f.p.Revoke(tx, f.now, b.ID) })
+		n = f.state("h").Networks[0]
+		x, _ = n.Interface(b.ID)
+		if !x.DrainUntil.IsZero() || len(x.Peers) != 0 {
+			t.Fatal("revocation honored drain")
+		}
+		f.update(func(tx store.Tx) error {
+			_, err := f.p.CreateService(tx, f.now, Global(), "n", api.CreateService{Name: "cut", Mode: api.Cutover})
+			return err
+		})
+		cut, _ := f.attach("h", "n", "cut")
+		first := quiesce(cut)
+		if first.Until.After(f.now) || !f.iface(cut.ID).Drained || !first.Until.Equal(quiesce(cut).Until) {
+			t.Fatal("cutover must end immediately and idempotently")
 		}
 	})
 }

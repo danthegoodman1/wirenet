@@ -68,3 +68,33 @@ func TestAnIdentifierCannotEscapeTheDirectory(t *testing.T) {
 		}
 	}
 }
+
+func TestCounterBlocksSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	j, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if floor, err := j.LoadCounter(); floor != 0 || err != nil {
+		t.Fatal(floor, err)
+	}
+	if err := j.ReserveCounters(123456); err != nil {
+		t.Fatal(err)
+	}
+	j, err = Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if floor, err := j.LoadCounter(); floor != 123456 || err != nil {
+		t.Fatal(floor, err)
+	}
+	if entries, err := j.Load(); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "counter"), []byte("truncated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.LoadCounter(); err == nil {
+		t.Fatal("corrupt counter silently reset")
+	}
+}
