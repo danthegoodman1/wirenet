@@ -797,6 +797,15 @@ func InNS(name string, fn func() error) error {
 
 // Serve accepts TCP connections in a namespace and answers each with reply.
 func Serve(ns string, addr netip.AddrPort, reply string) (net.Listener, error) {
+	return serve(ns, addr, reply, false)
+}
+
+// ServeEcho also echoes subsequent bytes to exercise an established flow.
+func ServeEcho(ns string, addr netip.AddrPort, reply string) (net.Listener, error) {
+	return serve(ns, addr, reply, true)
+}
+
+func serve(ns string, addr netip.AddrPort, reply string, echo bool) (net.Listener, error) {
 	var ln net.Listener
 	err := InNS(ns, func() error {
 		var err error
@@ -815,7 +824,11 @@ func Serve(ns string, addr netip.AddrPort, reply string) (net.Listener, error) {
 			go func() {
 				defer c.Close()
 				io.WriteString(c, reply)
-				io.Copy(io.Discard, c)
+				if echo {
+					io.Copy(c, c)
+				} else {
+					io.Copy(io.Discard, c)
+				}
 			}()
 		}
 	}()

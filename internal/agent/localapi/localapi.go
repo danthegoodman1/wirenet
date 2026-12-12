@@ -23,6 +23,7 @@ import (
 
 // Agent is what the API serves.
 type Agent interface {
+	Quiesce(context.Context, model.InterfaceID) (api.Drain, error)
 	Attach(context.Context, api.LocalAttach) (api.LocalInterface, error)
 	Detach(context.Context, model.InterfaceID) (api.LocalInterface, error)
 	Interfaces(context.Context) ([]api.LocalInterface, error)
@@ -38,6 +39,14 @@ func Handler(a Agent) http.Handler {
 			return
 		}
 		out, err := a.Attach(r.Context(), req)
+		respond(w, out, err)
+	})
+	mux.HandleFunc("POST /v1/quiesce", func(w http.ResponseWriter, r *http.Request) {
+		var req api.QuiesceRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		out, err := a.Quiesce(r.Context(), req.Interface)
 		respond(w, out, err)
 	})
 	mux.HandleFunc("POST /v1/detach", func(w http.ResponseWriter, r *http.Request) {
@@ -165,6 +174,13 @@ func (c *Client) do(ctx context.Context, method, path string, in, out any) error
 func (c *Client) Attach(ctx context.Context, req api.LocalAttach) (api.LocalInterface, error) {
 	var out api.LocalInterface
 	err := c.do(ctx, "POST", "/v1/attach", req, &out)
+	return out, err
+}
+
+// Quiesce stops new connections while keeping the workload attached.
+func (c *Client) Quiesce(ctx context.Context, id model.InterfaceID) (api.Drain, error) {
+	var out api.Drain
+	err := c.do(ctx, "POST", "/v1/quiesce", api.QuiesceRequest{Interface: id}, &out)
 	return out, err
 }
 

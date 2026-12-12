@@ -121,6 +121,8 @@ type Interface struct {
 	ListenPort  uint16            `json:"listen_port"`
 	State       LeaseState        `json:"state"`
 	Expires     time.Time         `json:"expires"`
+	// DrainUntil is set on a released backend that can finish existing flows.
+	DrainUntil time.Time `json:"drain_until,omitzero"`
 	// Name is the interface's own DNS name under the network's domain,
 	// member.service, when it holds a member name.
 	Name string `json:"name,omitempty"`
@@ -160,6 +162,8 @@ type Peer struct {
 	// Draining marks a released peer: installed, taking no new flows by
 	// service address, removed once the grace period ends.
 	Draining bool `json:"draining,omitempty"`
+	// DrainUntil is the shared deadline. Older control planes omit it.
+	DrainUntil *time.Time `json:"drain_until,omitempty"`
 	// Loopback is the peer's listen port when it runs on this host.
 	Loopback uint16 `json:"loopback,omitempty"`
 	// Keepalive arms persistent-keepalive on this side. On the loopback

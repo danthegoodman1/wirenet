@@ -314,6 +314,7 @@ func (s *Server) routes() []route {
 
 		{"POST /v1/agent/attach", host, s.attach, aWrite},
 		{"POST /v1/agent/release", host, s.release, aWrite},
+		{"POST /v1/agent/quiesce", host, s.quiesce, aWrite},
 		{"POST /v1/agent/renew", host, s.renew, nothing},
 		{"GET /v1/agent/state", host, s.hostPoll, aCall},
 

@@ -30,6 +30,7 @@ import (
 type ControlPlane interface {
 	Attach(ctx context.Context, req api.AttachRequest) (*api.AttachResponse, error)
 	Release(ctx context.Context, ids []model.InterfaceID) error
+	Quiesce(context.Context, model.InterfaceID) (api.Drain, error)
 	Renew(ctx context.Context, ids []model.InterfaceID) (api.RenewResponse, error)
 	HostState(ctx context.Context, since uint64, wait time.Duration) (api.StateUpdate, error)
 }
@@ -838,6 +839,22 @@ var ErrStopped = errors.New("agent stopping")
 // is ready to hand over.
 func (d *Daemon) Attach(ctx context.Context, a api.LocalAttach) (api.LocalInterface, error) {
 	return d.call(ctx, "attach", func(id agentcore.RequestID) { d.core.Attach(d.now(), id, a) })
+}
+
+// Quiesce commits a planned removal. Polls carry the same authoritative
+// deadline to both ends, including after restart. Only Detach removes the
+// device and namespace.
+func (d *Daemon) Quiesce(ctx context.Context, id model.InterfaceID) (api.Drain, error) {
+	held, err := query(d, ctx, func() bool {
+		return slices.ContainsFunc(d.core.Interfaces(), func(li api.LocalInterface) bool { return li.Interface == id && li.Ready })
+	})
+	if err != nil {
+		return api.Drain{}, err
+	}
+	if !held {
+		return api.Drain{}, agentcore.ErrNoInterface
+	}
+	return d.cp.Quiesce(ctx, id)
 }
 
 // Detach tears an interface down.

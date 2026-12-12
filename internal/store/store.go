@@ -89,9 +89,9 @@ type ReadTx interface {
 	// Expired lists up to limit live interfaces whose lease expired before
 	// t, soonest expiry first.
 	Expired(t time.Time, limit int) ([]Interface, error)
-	// Undrained lists up to limit released interfaces still draining that
-	// ended before t, oldest first.
-	Undrained(t time.Time, limit int) ([]Interface, error)
+	// Undrained lists released interfaces whose explicit deadline has
+	// arrived or whose ordinary release predates before, oldest first.
+	Undrained(before, now time.Time, limit int) ([]Interface, error)
 	// Ended lists up to limit drained interfaces that ended before t,
 	// oldest first.
 	Ended(t time.Time, limit int) ([]Interface, error)
@@ -229,6 +229,8 @@ type Interface struct {
 	Created    time.Time         `json:"created"`
 	// Ended is when the interface was released or revoked.
 	Ended time.Time `json:"ended,omitzero"`
+	// DrainUntil records an explicit quiesce deadline, zero for ordinary detach.
+	DrainUntil time.Time `json:"drain_until,omitzero"`
 	// Drained marks an ended interface whose peers no longer hold it: a
 	// revoked one at once, a released one once its grace period ends.
 	Drained bool `json:"drained,omitempty"`

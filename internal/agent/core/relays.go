@@ -397,7 +397,7 @@ func (c *Core) register(now time.Time, st *nsState, want func(model.Key, netip.A
 		return nil
 	}
 	x, ok := n.Interface(i.id)
-	if !ok || x.State != api.Live {
+	if !ok || x.State != api.Live && !(x.State == api.Released && now.Before(x.DrainUntil)) {
 		return nil
 	}
 	var sent []sentTo

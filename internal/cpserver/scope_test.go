@@ -133,6 +133,7 @@ func (ty *tenancy) calls() map[string]routeCall {
 		"PUT /v1/admins/{admin}/scope":             {class: "operator", in: "/v1/admins/missing/scope", body: `{"networks":["shop"]}`},
 		"DELETE /v1/admins/{admin}":                {class: "operator", in: "/v1/admins/missing"},
 		"POST /v1/agent/attach":                    {class: "host", in: "/v1/agent/attach", body: `{}`},
+		"POST /v1/agent/quiesce":                   {class: "host", in: "/v1/agent/quiesce", body: `{"interface":"missing"}`},
 		"POST /v1/agent/release":                   {class: "host", in: "/v1/agent/release", body: `{"interfaces":[]}`},
 		"POST /v1/agent/renew":                     {class: "host", in: "/v1/agent/renew", body: `{"interfaces":[]}`},
 		"GET /v1/agent/state":                      {class: "host", in: "/v1/agent/state?since=0"},

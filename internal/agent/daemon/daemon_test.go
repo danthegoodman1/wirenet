@@ -59,7 +59,8 @@ func (soloCP) Attach(ctx context.Context, req api.AttachRequest) (*api.AttachRes
 	return &api.AttachResponse{Interface: req.Interface, State: n}, nil
 }
 
-func (soloCP) Release(context.Context, []model.InterfaceID) error { return nil }
+func (soloCP) Quiesce(context.Context, model.InterfaceID) (api.Drain, error) { return api.Drain{}, nil }
+func (soloCP) Release(context.Context, []model.InterfaceID) error            { return nil }
 
 func (soloCP) Renew(context.Context, []model.InterfaceID) (api.RenewResponse, error) {
 	return api.RenewResponse{}, nil

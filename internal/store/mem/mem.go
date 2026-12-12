@@ -212,9 +212,15 @@ func (t *tx) Expired(at time.Time, limit int) ([]store.Interface, error) {
 	slices.SortStableFunc(out, func(a, b store.Interface) int { return a.Expires.Compare(b.Expires) })
 	return capped(out, limit), nil
 }
-func (t *tx) Undrained(at time.Time, limit int) ([]store.Interface, error) {
+func (t *tx) Undrained(at, now time.Time, limit int) ([]store.Interface, error) {
 	out := t.interfaces.scan(func(i store.Interface) bool {
-		return i.State == api.Released && !i.Drained && i.Ended.Before(at)
+		if i.State != api.Released || i.Drained {
+			return false
+		}
+		if !i.DrainUntil.IsZero() {
+			return !now.Before(i.DrainUntil)
+		}
+		return i.Ended.Before(at)
 	})
 	slices.SortStableFunc(out, func(a, b store.Interface) int { return a.Ended.Compare(b.Ended) })
 	return capped(out, limit), nil

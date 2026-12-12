@@ -127,7 +127,7 @@ For each phase, add a failing regression first. Check simulator properties indep
 | Complete | Work | 5D · Make path choices explicit | `TestRemoteEdgesRequireTransport` checks transactional rejection and co-location. `TestFailedRelayLosesEvenRoamedEndpoints` checks observed roaming and loss. |
 | Complete | Work | 5E · Reserve counters durably | `ReserveCounters` orders a durable journal reservation before the first send. The simulator retains the upper bound across restarts. |
 | In Progress | Test | 5F · Exercise placement and failure | Pending additional gateway and deny cases. Counter restart, malformed disk state, placement rollback and failed relay tests passed locally. |
-| In Progress | Gate | 5G · Verify delivery | Pending end-to-end failover verification on the new head. |
+| Complete | Gate | 5G · Verify delivery | Relay and kernel jobs in [PR 10](https://github.com/danthegoodman1/wirenet/pull/10) passed alongside the agent regressions. |
 
 ## Phase 6 — Bound control-plane work under churn
 
@@ -187,10 +187,10 @@ For each phase, add a failing regression first. Check simulator properties indep
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | Complete | Finding | 8A · Reproduced concurrent teardown | One [Detach](https://github.com/danthegoodman1/wirenet/blob/7ec2981fd1b5f0bf15940b8e12d289a985849106/internal/agent/core/lifecycle.go#L293) emitted release, device deletion and namespace deletion in the same planning pass. [Clients retain peers](https://github.com/danthegoodman1/wirenet/blob/7ec2981fd1b5f0bf15940b8e12d289a985849106/internal/agent/core/target.go#L86), but the backend loses its device. [The existing kernel test](https://github.com/danthegoodman1/wirenet/blob/7ec2981fd1b5f0bf15940b8e12d289a985849106/internal/kernel/linux/linux_test.go#L748) swaps addresses on a device it keeps alive. It cannot prove the [drain promise](SPEC.md#convergence) through detach. |
-| Incomplete | Decision | 8B · Specify the runtime contract | Missing the pre-detach API, name ownership, deadline and restart semantics in the spec and README. Keep final teardown tied to the workload even during an outage. |
-| Incomplete | Work | 8C · Separate selection from teardown | Missing a transition that retains the serving side's return path, enforces no new flows, maintains registration and gives revocation precedence. |
-| Incomplete | Test | 8D · Verify real flows | Missing dual-stack round trips on established connections, replacement selection, forced termination and recovery tests. |
-| Incomplete | Gate | 8E · Prove the guarantee | Missing daemon evidence through the public API with the old workload still running, followed by leak-free teardown. |
+| Complete | Decision | 8B · Specify the runtime contract | `POST /v1/quiesce` and `wirenetctl quiesce` release the name once, keep the workload running and return the same absolute deadline on retry. Final detach stays immediate. |
+| Complete | Work | 8C · Separate selection from teardown | `Plane.Quiesce`, migration 0008, `compile.Network` and `Core.target` keep the return path through the deadline. `TestQuiesceDeadlineAndRevocation` covers forced termination, cutover and name reuse. |
+| Complete | Test | 8D · Verify real flows | `TestAReplacedBackendKeepsItsConnectionsUntilTheGracePeriodEnds` checks dual-stack echo through an agent restart, new selection, old-address refusal and final teardown. |
+| In Progress | Gate | 8E · Prove the guarantee | Pending confirmation on the migrated PostgreSQL store. The Linux namespace test passed for co-location and relay. |
 
 ## Phase 9 — Give every eligible backend a share
 

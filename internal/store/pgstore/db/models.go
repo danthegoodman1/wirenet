@@ -57,6 +57,7 @@ type Interface struct {
 	Ended      time.Time
 	Drained    bool
 	Member     string
+	DrainUntil *time.Time
 }
 
 type Meta struct {

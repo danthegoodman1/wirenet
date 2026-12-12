@@ -906,6 +906,42 @@ func DeviceConfig(tx store.ReadTx, id model.InterfaceID) (api.DeviceConfig, erro
 	return c, nil
 }
 
+// Quiesce releases a running workload. The host retains its namespace for
+// established traffic until final detach. A retry never extends the drain.
+func (p *Plane) Quiesce(tx store.Tx, now time.Time, host model.HostID, id model.InterfaceID) (api.Drain, error) {
+	i, err := tx.Interface(id)
+	if err != nil {
+		return api.Drain{}, notFound(err, "interface "+string(id))
+	}
+	if i.Host != host || i.Kind != api.Workload {
+		return api.Drain{}, notFound(store.ErrNotFound, "interface "+string(id))
+	}
+	if i.State == api.Revoked {
+		return api.Drain{}, apiErr(api.CodeConflict, "interface %s is revoked", id)
+	}
+	if i.State == api.Live {
+		svc, err := tx.Service(i.Service)
+		if err != nil {
+			return api.Drain{}, err
+		}
+		i.State, i.Ended = api.Released, now
+		i.Drained = svc.Mode == api.Cutover
+		i.DrainUntil = now
+		if !i.Drained {
+			i.DrainUntil = now.Add(p.Config.DrainGrace)
+		}
+		// Match PostgreSQL precision so a retry returns the same instant.
+		i.DrainUntil = i.DrainUntil.Truncate(time.Microsecond)
+		if _, err := p.end(tx, now, i, i.Drained); err != nil {
+			return api.Drain{}, err
+		}
+	}
+	if i.DrainUntil.IsZero() {
+		return api.Drain{}, apiErr(api.CodeConflict, "interface %s already detached", id)
+	}
+	return api.Drain{Interface: id, Until: i.DrainUntil}, nil
+}
+
 // Release ends a host's interfaces as a planned removal: peers drain them
 // over the grace period. Releasing an interface already ended, or one the
 // host does not hold, changes nothing. A development machine is not its
@@ -1075,7 +1111,7 @@ func (p *Plane) sweep(tx store.Tx, now time.Time) (int, error) {
 	if changed >= SweepBatch {
 		return changed, nil
 	}
-	draining, err := tx.Undrained(now.Add(-p.Config.DrainGrace), SweepBatch-changed)
+	draining, err := tx.Undrained(now.Add(-p.Config.DrainGrace), now, SweepBatch-changed)
 	if err != nil {
 		return 0, err
 	}

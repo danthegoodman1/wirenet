@@ -1154,3 +1154,53 @@ func TestRemoteEdgesRequireTransport(t *testing.T) {
 		}
 	})
 }
+
+func TestQuiesceDeadlineAndRevocation(t *testing.T) {
+	eachStore(t, func(t *testing.T, f *fixture) {
+		f.network(api.CreateNetwork{Name: "n"})
+		f.service("n", "a", false)
+		f.service("n", "b", false)
+		f.rule("n", "a", "b", model.TCP, 42)
+		f.attach("h", "n", "a")
+		b, _ := f.member("h", "n", "b", "one", false)
+		other := f.host("other")
+		if err := f.tryUpdate(func(tx store.Tx) error { _, err := f.p.Quiesce(tx, f.now, other, b.ID); return err }); apiCode(err) != api.CodeNotFound {
+			t.Fatalf("foreign host got %v", err)
+		}
+		quiesce := func(i store.Interface) api.Drain {
+			var d api.Drain
+			f.update(func(tx store.Tx) error {
+				var err error
+				d, err = f.p.Quiesce(tx, f.now, i.Host, i.ID)
+				return err
+			})
+			return d
+		}
+		d := quiesce(b)
+		f.now = f.now.Add(time.Second)
+		if !quiesce(b).Until.Equal(d.Until) {
+			t.Fatal("retry extended drain")
+		}
+		n := f.state("h").Networks[0]
+		x, ok := n.Interface(b.ID)
+		if !ok || !x.DrainUntil.Equal(d.Until) || len(x.Peers) != 1 || len(x.Inbound) != 0 || x.Name != "" {
+			t.Fatalf("draining state: %+v", x)
+		}
+		f.member("h", "n", "b", "one", false)
+		f.update(func(tx store.Tx) error { return f.p.Revoke(tx, f.now, b.ID) })
+		n = f.state("h").Networks[0]
+		x, _ = n.Interface(b.ID)
+		if !x.DrainUntil.IsZero() || len(x.Peers) != 0 {
+			t.Fatal("revocation honored drain")
+		}
+		f.update(func(tx store.Tx) error {
+			_, err := f.p.CreateService(tx, f.now, Global(), "n", api.CreateService{Name: "cut", Mode: api.Cutover})
+			return err
+		})
+		cut, _ := f.attach("h", "n", "cut")
+		first := quiesce(cut)
+		if first.Until.After(f.now) || !f.iface(cut.ID).Drained || !first.Until.Equal(quiesce(cut).Until) {
+			t.Fatal("cutover must end immediately and idempotently")
+		}
+	})
+}

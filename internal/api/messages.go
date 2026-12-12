@@ -367,6 +367,17 @@ type LocalInterface struct {
 	Member string `json:"member,omitempty"`
 }
 
+// QuiesceRequest removes a workload from selection before final detach.
+type QuiesceRequest struct {
+	Interface model.InterfaceID `json:"interface"`
+}
+
+// Drain gives the control plane's absolute deadline, unchanged on retry.
+type Drain struct {
+	Interface model.InterfaceID `json:"interface"`
+	Until     time.Time         `json:"until"`
+}
+
 // LocalDetach asks the agent to tear an interface down.
 type LocalDetach struct {
 	Interface model.InterfaceID `json:"interface"`

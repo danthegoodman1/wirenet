@@ -235,8 +235,16 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 			State:       x.State,
 			Name:        memberName(x, services),
 		}
-		if x.State == api.Live {
+		// A released workload can still be running. Retain only its
+		// return paths. No reach, inbound grants or service membership.
+		if x.State == api.Released && !x.Drained && x.Kind == api.Workload && services[x.Service].Mode != api.Cutover {
+			iface.DrainUntil = x.DrainUntil
+		}
+		if x.State == api.Live || !iface.DrainUntil.IsZero() {
 			for _, y := range connected {
+				if y.State == api.Released && services[y.Service].Mode == api.Cutover {
+					continue
+				}
 				if y.ID == x.ID || y.Kind == api.Device || !links.Connects(x, y) {
 					continue
 				}
@@ -245,6 +253,8 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 					iface.Peers = append(iface.Peers, p)
 				}
 			}
+		}
+		if x.State == api.Live {
 			// A gateway peers with its development machines, reaches what
 			// they may reach, and answers their names.
 			fronted := map[model.ServiceID]bool{}
@@ -355,6 +365,10 @@ func peer(x, y store.Interface, links Links, edges map[[2]model.InterfaceID]stor
 		PublicKey: y.PublicKey,
 		Allowed:   []netip.Prefix{netip.PrefixFrom(y.Addr6, 128)},
 		Draining:  y.State == api.Released,
+	}
+	if p.Draining && !y.DrainUntil.IsZero() {
+		until := y.DrainUntil
+		p.DrainUntil = &until
 	}
 	if x.Addr4.IsValid() && y.Addr4.IsValid() {
 		p.Allowed = append(p.Allowed, netip.PrefixFrom(y.Addr4, 32))

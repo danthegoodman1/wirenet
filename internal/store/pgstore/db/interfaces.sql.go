@@ -21,7 +21,7 @@ func (q *Queries) DeleteInterface(ctx context.Context, id string) error {
 }
 
 const getHolder = `-- name: GetHolder :one
-SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member FROM interfaces
+SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member, drain_until FROM interfaces
 WHERE service = $1 AND member = $2 AND state = 'live' AND member <> ''
 `
 
@@ -51,12 +51,13 @@ func (q *Queries) GetHolder(ctx context.Context, arg GetHolderParams) (Interface
 		&i.Ended,
 		&i.Drained,
 		&i.Member,
+		&i.DrainUntil,
 	)
 	return i, err
 }
 
 const getInterface = `-- name: GetInterface :one
-SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member FROM interfaces WHERE id = $1
+SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member, drain_until FROM interfaces WHERE id = $1
 `
 
 func (q *Queries) GetInterface(ctx context.Context, id string) (Interface, error) {
@@ -79,12 +80,13 @@ func (q *Queries) GetInterface(ctx context.Context, id string) (Interface, error
 		&i.Ended,
 		&i.Drained,
 		&i.Member,
+		&i.DrainUntil,
 	)
 	return i, err
 }
 
 const listEnded = `-- name: ListEnded :many
-SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member FROM interfaces
+SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member, drain_until FROM interfaces
 WHERE state <> 'live' AND drained AND ended < $1
 ORDER BY ended, id
 LIMIT $2
@@ -121,6 +123,7 @@ func (q *Queries) ListEnded(ctx context.Context, arg ListEndedParams) ([]Interfa
 			&i.Ended,
 			&i.Drained,
 			&i.Member,
+			&i.DrainUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -133,7 +136,7 @@ func (q *Queries) ListEnded(ctx context.Context, arg ListEndedParams) ([]Interfa
 }
 
 const listExpired = `-- name: ListExpired :many
-SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member FROM interfaces
+SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member, drain_until FROM interfaces
 WHERE state = 'live' AND expires < $1
 ORDER BY expires, id
 LIMIT $2
@@ -171,6 +174,7 @@ func (q *Queries) ListExpired(ctx context.Context, arg ListExpiredParams) ([]Int
 			&i.Ended,
 			&i.Drained,
 			&i.Member,
+			&i.DrainUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -183,7 +187,7 @@ func (q *Queries) ListExpired(ctx context.Context, arg ListExpiredParams) ([]Int
 }
 
 const listHostInterfaces = `-- name: ListHostInterfaces :many
-SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member FROM interfaces WHERE host = $1 ORDER BY id
+SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member, drain_until FROM interfaces WHERE host = $1 ORDER BY id
 `
 
 func (q *Queries) ListHostInterfaces(ctx context.Context, host string) ([]Interface, error) {
@@ -212,6 +216,7 @@ func (q *Queries) ListHostInterfaces(ctx context.Context, host string) ([]Interf
 			&i.Ended,
 			&i.Drained,
 			&i.Member,
+			&i.DrainUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -224,7 +229,7 @@ func (q *Queries) ListHostInterfaces(ctx context.Context, host string) ([]Interf
 }
 
 const listInterfaces = `-- name: ListInterfaces :many
-SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member FROM interfaces WHERE network = $1 ORDER BY id
+SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member, drain_until FROM interfaces WHERE network = $1 ORDER BY id
 `
 
 func (q *Queries) ListInterfaces(ctx context.Context, network string) ([]Interface, error) {
@@ -253,6 +258,7 @@ func (q *Queries) ListInterfaces(ctx context.Context, network string) ([]Interfa
 			&i.Ended,
 			&i.Drained,
 			&i.Member,
+			&i.DrainUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -265,19 +271,21 @@ func (q *Queries) ListInterfaces(ctx context.Context, network string) ([]Interfa
 }
 
 const listUndrained = `-- name: ListUndrained :many
-SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member FROM interfaces
-WHERE state = 'released' AND NOT drained AND ended < $1
+SELECT id, network, service, host, kind, gateway, public_key, addr6, addr4, listen_port, state, expires, created, ended, drained, member, drain_until FROM interfaces
+WHERE state = 'released' AND NOT drained
+  AND ((drain_until IS NULL AND ended < $1) OR drain_until <= $2::timestamptz)
 ORDER BY ended, id
-LIMIT $2
+LIMIT $3
 `
 
 type ListUndrainedParams struct {
 	Before time.Time
+	AsOf   time.Time
 	Lim    *int32
 }
 
 func (q *Queries) ListUndrained(ctx context.Context, arg ListUndrainedParams) ([]Interface, error) {
-	rows, err := q.db.Query(ctx, listUndrained, arg.Before, arg.Lim)
+	rows, err := q.db.Query(ctx, listUndrained, arg.Before, arg.AsOf, arg.Lim)
 	if err != nil {
 		return nil, err
 	}
@@ -302,6 +310,7 @@ func (q *Queries) ListUndrained(ctx context.Context, arg ListUndrainedParams) ([
 			&i.Ended,
 			&i.Drained,
 			&i.Member,
+			&i.DrainUntil,
 		); err != nil {
 			return nil, err
 		}
@@ -316,14 +325,15 @@ func (q *Queries) ListUndrained(ctx context.Context, arg ListUndrainedParams) ([
 const putInterface = `-- name: PutInterface :exec
 INSERT INTO interfaces (
 	id, network, service, host, kind, gateway, public_key, addr6, addr4,
-	listen_port, state, expires, created, ended, drained, member
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+	listen_port, state, expires, created, ended, drained, member, drain_until
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 ON CONFLICT (id) DO UPDATE SET
 	network = excluded.network, service = excluded.service, host = excluded.host,
 	kind = excluded.kind, gateway = excluded.gateway, public_key = excluded.public_key,
 	addr6 = excluded.addr6, addr4 = excluded.addr4, listen_port = excluded.listen_port,
 	state = excluded.state, expires = excluded.expires, created = excluded.created,
-	ended = excluded.ended, drained = excluded.drained, member = excluded.member
+	ended = excluded.ended, drained = excluded.drained, member = excluded.member,
+	drain_until = excluded.drain_until
 `
 
 type PutInterfaceParams struct {
@@ -343,6 +353,7 @@ type PutInterfaceParams struct {
 	Ended      time.Time
 	Drained    bool
 	Member     string
+	DrainUntil *time.Time
 }
 
 func (q *Queries) PutInterface(ctx context.Context, arg PutInterfaceParams) error {
@@ -363,6 +374,7 @@ func (q *Queries) PutInterface(ctx context.Context, arg PutInterfaceParams) erro
 		arg.Ended,
 		arg.Drained,
 		arg.Member,
+		arg.DrainUntil,
 	)
 	return err
 }

@@ -262,6 +262,8 @@ A change sends one message to each host with a policy-connected interface. Each 
 | Remove a backend | Remove its slots; after a grace period, remove its peer, destroy its sockets and then remove their conntrack entries |
 | Revoke an interface | Remove its slots, peer, conntrack entries and sockets at once |
 
+For a graceful replacement, start the new backend, then call `wirenetctl quiesce IFACE` on the old host. Keep the process running while existing requests finish. The response gives the shared deadline. Retry the same call without extending it. The member name is released immediately. Stop the process and call `wirenetctl detach IFACE` when done or at the deadline. Detach alone still tears down immediately. A revocation or a service in `cutover` mode skips the wait. Upgrade the control plane and participating agents first.
+
 Each client flips in one step. Across clients the change is eventually consistent, and each agent reports how long its namespaces took to settle (`wirenet_agent_convergence_seconds`).
 
 ## Operator guide

@@ -463,10 +463,17 @@ func testUndrained(t *testing.T, s store.Store) {
 		lease("if-g", api.Released, false, at(1), at(25)),
 	)
 	undrained := func(before time.Time, limit int) []model.InterfaceID {
-		return ids(read(t, s, func(tx store.ReadTx) ([]store.Interface, error) { return tx.Undrained(before, limit) }))
+		return ids(read(t, s, func(tx store.ReadTx) ([]store.Interface, error) { return tx.Undrained(before, before, limit) }))
 	}
 	same(t, "Undrained", undrained(at(100), 10), []model.InterfaceID{"if-b", "if-g", "if-a"})
 	same(t, "Undrained up to 1", undrained(at(100), 1), []model.InterfaceID{"if-b"})
+	// An explicit deadline overrides the configured grace period on a
+	// different replica. A due deadline is inclusive.
+	i := lease("if-q", api.Released, false, at(1), at(6))
+	i.DrainUntil = at(100)
+	put(t, s, putInterface, i)
+	same(t, "early", undrained(at(99), 1), []model.InterfaceID{"if-b"})
+	same(t, "due", undrained(at(100), 1), []model.InterfaceID{"if-q"})
 }
 
 func testEnded(t *testing.T, s store.Store) {

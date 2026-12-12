@@ -537,6 +537,20 @@ func (s *Server) attach(r *http.Request, p principal) (any, error) {
 	return resp, nil
 }
 
+func (s *Server) quiesce(r *http.Request, p principal) (any, error) {
+	req, err := decode[api.QuiesceRequest](r)
+	if err != nil {
+		return nil, err
+	}
+	var result api.Drain
+	_, err = s.update(r.Context(), "quiesce", func(tx store.Tx) error {
+		var err error
+		result, err = s.plane.Quiesce(tx, s.now(), p.host, req.Interface)
+		return err
+	})
+	return result, err
+}
+
 func (s *Server) release(r *http.Request, p principal) (any, error) {
 	req, err := decode[api.ReleaseRequest](r)
 	if err != nil {
