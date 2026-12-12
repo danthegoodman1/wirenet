@@ -363,14 +363,34 @@ func (c *Core) settled(now time.Time, st *nsState, i *iface) {
 		i.priv = model.Key{}
 		i.phase, i.attachSent = registering, true
 		c.emit(CallAttach{Request: c.attachRequest(i)})
-	case configuring:
+	case configuring, ready:
+		if len(i.waiting) == 0 {
+			return
+		}
+		if !c.liveBinding(i) {
+			c.failHandover(i, errSuperseded)
+			return
+		}
 		// A workload sends as soon as it holds its namespace, so the
 		// namespace waits, a bounded time, for the slots it holds back.
 		if len(st.awaiting) > 0 && now.Before(i.handoverBy) {
 			return
 		}
-		i.phase = ready
-		c.emit(WriteJournal{Entry: c.entry(i)})
+		if c.resolver && (!i.dnsReady || i.dnsRevision != st.revision) {
+			if i.dnsBy.IsZero() || i.dnsRevision != st.revision {
+				if i.dnsBy.IsZero() {
+					i.dnsBy = now.Add(c.cfg.AttachTimeout)
+				}
+				i.dnsRevision, i.dnsReady = st.revision, false
+				c.emit(SyncResolver{})
+			}
+			return
+		}
+		i.clearDNS()
+		if i.phase == configuring {
+			i.phase = ready
+			c.emit(WriteJournal{Entry: c.entry(i)})
+		}
 		for _, req := range i.waiting {
 			c.emit(Reply{Request: req, Interface: c.describe(i)})
 		}
@@ -595,7 +615,7 @@ func (c *Core) Observed(now time.Time, ns kernel.Namespace, err error) {
 			delete(st.chosen, key)
 		}
 	}
-	if i, ok := c.ifaces[st.iface]; ok && i.phase == ready && (!hasDev || !dev.HasKey || dev.PublicKey != i.pub) {
+	if i, ok := c.ifaces[st.iface]; ok && (i.phase == ready || i.phase == configuring) && (!hasDev || !dev.HasKey || dev.PublicKey != i.pub) {
 		// The device vanished or changed behind the agent's back: its key
 		// is gone, and so is the interface.
 		i.phase = detaching

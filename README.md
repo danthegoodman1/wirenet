@@ -105,7 +105,7 @@ sudo bin/wirenetctl attach db-1 shop db > db.json
 sudo bin/wirenetctl attach web-1 shop web > web.json
 ```
 
-Each attach answers with the workload's namespace, address, interface and resolver. Serve from `db-1` and dial it by name from `web-1`:
+Each attach answers with the workload's namespace, address, interface and resolver. The resolver address is present only with DNS enabled and listeners ready. Reuse the same workload name, service, network, kind and member for a retry. While an agent waits for its first poll after restart, retry a response of `503 unavailable`. Serve from `db-1` and dial it by name from `web-1`:
 
 ```console
 echo "hello from db-1" > index.html

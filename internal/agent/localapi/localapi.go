@@ -81,7 +81,11 @@ func respond(w http.ResponseWriter, out any, err error) {
 		default:
 			ae = &api.Error{Code: "failed", Message: err.Error()}
 		}
-		w.WriteHeader(http.StatusBadRequest)
+		status := http.StatusBadRequest
+		if ae.Code == api.CodeUnavailable {
+			status = http.StatusServiceUnavailable
+		}
+		w.WriteHeader(status)
 		json.NewEncoder(w).Encode(ae)
 		return
 	}

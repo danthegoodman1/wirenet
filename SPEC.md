@@ -114,6 +114,10 @@ The underlay may be IPv4 or IPv6 independently of the overlay, so either overlay
 
 ### The interface
 
+An attach succeeds only for a live binding of the requested workload, service, network, kind and member to the device key in the latest state the agent holds. A retry before the first poll can verify an adopted binding returns `unavailable`. A host update includes each local interface’s service name to support name and ID retries. This gives no additional dial rights.
+
+With DNS enabled, handover also waits for successful UDP and TCP listener setup for that interface and revision. The resolver retries failed setup while the attach waits, bounded by the agent's attach timeout from the start of listener setup. A failed new handover tears down its namespace and releases its lease. A failed retry preserves the existing workload. With DNS disabled the answer carries no resolver address.
+
 The host agent builds the whole data plane for a workload before the workload exists, then hands over a finished namespace:
 
 1. Mint the interface's keypair. The private half never leaves the host, and the control plane is told only the public half.

@@ -199,6 +199,12 @@ const (
 	SessionPollMax = 128 * time.Millisecond
 )
 
+// SyncResolver asks the driver to serve the latest zones. ResolverDone
+// reports which namespaces could open all their listeners.
+type SyncResolver struct{}
+
+func (SyncResolver) isAction() {}
+
 // Scan asks for a snapshot of the kernel, which comes back through Scanned,
 // to find devices the agent made in namespaces only a process holds.
 type Scan struct{}
@@ -264,6 +270,12 @@ type iface struct {
 	// slots still wait for.
 	deadline   time.Time
 	handoverBy time.Time
+	// dnsBy bounds listener retries. dnsRevision is the revision sent,
+	// dnsReady its successful acknowledgment.
+	dnsBy       time.Time
+	dnsRevision uint64
+	dnsReady    bool
+	dnsErr      error
 	// waiting holds attach calls answered once the interface is ready, or
 	// with an error if it aborts; detachers, detach calls answered once it
 	// is torn down.
@@ -391,9 +403,10 @@ type relayHealth struct {
 
 // Core is one host's agent logic.
 type Core struct {
-	cfg     Config
-	rand    io.Reader
-	desired *api.HostState
+	resolver bool
+	cfg      Config
+	rand     io.Reader
+	desired  *api.HostState
 	// synced records a poll answered since start; until then, interfaces
 	// adopted from the kernel keep what they hold.
 	synced  bool

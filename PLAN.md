@@ -769,3 +769,4 @@ The scope, gates and evidence live in [REVIEW_PLAN.md](REVIEW_PLAN.md). Keep the
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | In Progress | Work | 15A · Recovery after partial failure | Review phases 1–3 record the read retry, interrupted socket cleanup and lease recovery regressions. |
+| In Progress | Work | 15B · Attach handover | Review phase 4 records binding validation and per-interface DNS results. |

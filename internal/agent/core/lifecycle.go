@@ -197,6 +197,9 @@ func (c *Core) Attach(now time.Time, req RequestID, a api.LocalAttach) {
 	reply := func(err error) {
 		c.emit(Reply{Request: req, Err: fmt.Errorf("%w: %w", ErrAttachFailed, err)})
 	}
+	if a.Kind == "" {
+		a.Kind = api.Workload
+	}
 	if a.Name == "" || a.Network == "" || a.Service == "" {
 		reply(errors.New("attach needs a workload name, a network and a service"))
 		return
@@ -206,8 +209,8 @@ func (c *Core) Attach(now time.Time, req RequestID, a api.LocalAttach) {
 		if i.name != a.Name || i.phase.tearingDown() {
 			continue
 		}
-		if i.netRef != "" && (i.netRef != a.Network || i.svcRef != a.Service) {
-			reply(fmt.Errorf("workload %q is attached to another service", a.Name))
+		if a.Kind != i.kind {
+			reply(errors.New("workload is attached with another kind"))
 			return
 		}
 		// The journal keeps the member, so an adopted interface is judged
@@ -216,10 +219,23 @@ func (c *Core) Attach(now time.Time, req RequestID, a api.LocalAttach) {
 			reply(fmt.Errorf("workload %q is attached as another member", a.Name))
 			return
 		}
+		if i.phase == ready && !c.liveBinding(i) {
+			// An adopted namespace keeps its existing traffic before the
+			// first poll, but its lease cannot yet be vouched for.
+			if !c.synced {
+				c.emit(Reply{Request: req, Err: &api.Error{Code: api.CodeUnavailable, Message: "waiting for first state poll, retry attach"}})
+			} else {
+				reply(errSuperseded)
+			}
+			return
+		}
+		if !c.sameBinding(i, a) {
+			reply(fmt.Errorf("workload %q is attached to another service", a.Name))
+			return
+		}
+		i.waiting = append(i.waiting, req)
 		if i.phase == ready {
-			c.emit(Reply{Request: req, Interface: c.describe(i)})
-		} else {
-			i.waiting = append(i.waiting, req)
+			c.ns[i.ns].dirty = true
 		}
 		return
 	}
@@ -239,18 +255,39 @@ func (c *Core) Attach(now time.Time, req RequestID, a api.LocalAttach) {
 		return
 	}
 	id := model.InterfaceID(idStr)
-	kind := a.Kind
-	if kind == "" {
-		kind = api.Workload
-	}
 	i := &iface{
 		id: id, name: a.Name, phase: creating, ns: c.cfg.Prefix + model.Short(idStr), port: port,
-		priv: priv, pub: priv.Public(), netRef: a.Network, svcRef: a.Service, kind: kind,
+		priv: priv, pub: priv.Public(), netRef: a.Network, svcRef: a.Service, kind: a.Kind,
 		member: a.Member, replace: a.Replace,
 		deadline: now.Add(c.cfg.AttachTimeout), waiting: []RequestID{req},
 	}
 	c.ifaces[id] = i
 	c.ns[i.ns] = newNS(i.ns, id)
+}
+
+var errSuperseded = errors.New("attachment no longer live in current state")
+
+func (c *Core) liveBinding(i *iface) bool {
+	n := c.desired.Networks[i.network]
+	if n == nil {
+		return false
+	}
+	x, ok := n.Interface(i.id)
+	return ok && x.State == api.Live && x.PublicKey == i.pub && x.Service == i.service && x.Kind == i.kind
+}
+
+// sameBinding accepts either spelling once the control plane has resolved
+// the names. Journaled IDs remain authoritative across an agent restart.
+func (c *Core) sameBinding(i *iface, a api.LocalAttach) bool {
+	if i.network == "" {
+		return i.netRef == a.Network && i.svcRef == a.Service
+	}
+	n := c.desired.Networks[i.network]
+	if n == nil || a.Network != string(i.network) && a.Network != n.Name {
+		return false
+	}
+	x, ok := n.Interface(i.id)
+	return ok && (a.Service == string(i.service) || a.Service == x.ServiceName || x.ServiceName == "" && a.Service == i.svcRef)
 }
 
 // freePort picks the lowest listen port no interface of this agent holds
@@ -339,6 +376,10 @@ func (c *Core) AttachDone(now time.Time, id model.InterfaceID, resp *api.AttachR
 		c.emit(CallAttach{Request: c.attachRequest(i)})
 		return
 	}
+	if resp == nil || resp.Interface != id {
+		c.abort(i, errors.New("control plane returned another attachment"))
+		return
+	}
 	n := resp.State
 	x, ok := n.Interface(id)
 	if !ok {
@@ -346,8 +387,13 @@ func (c *Core) AttachDone(now time.Time, id model.InterfaceID, resp *api.AttachR
 		return
 	}
 	i.network, i.service = n.Network, x.Service
-	i.addr6, i.addr4 = x.Addr6, x.Addr4
 	c.desired.Merge(n)
+	if !c.liveBinding(i) {
+		c.abort(i, errSuperseded)
+		return
+	}
+	_, x, _ = c.desired.Interface(id)
+	i.addr6, i.addr4 = x.Addr6, x.Addr4
 	i.phase, i.handoverBy = configuring, now.Add(c.cfg.AckWait)
 	c.ns[i.ns].dirty = true
 	// The answer carries the network at a newer revision, which other
@@ -450,6 +496,10 @@ func (c *Core) refresh() {
 		if !ok || i.phase != ready && i.phase != configuring {
 			continue
 		}
+		if i.phase == configuring && !c.liveBinding(i) {
+			c.abort(i, errSuperseded)
+			continue
+		}
 		n, ok := c.desired.Networks[i.network]
 		if !ok || n.Revision != st.revision {
 			st.dirty = true
@@ -485,10 +535,77 @@ func (c *Core) describe(i *iface) api.LocalInterface {
 	if n, x, ok := c.desired.Interface(i.id); ok {
 		li.Addr6, li.Addr4 = x.Addr6, x.Addr4
 		li.Search = n.Domain()
-		li.Resolver = dns.ListenAddr().Addr()
+		if c.resolver {
+			li.Resolver = dns.ListenAddr().Addr()
+		}
 		if x.Name != "" {
 			li.Member = x.Name + "." + n.Domain()
 		}
 	}
 	return li
+}
+
+// EnableResolver makes listener setup part of the handover. A driver that
+// does not run a resolver advertises no resolver address.
+func (c *Core) EnableResolver() { c.resolver = true }
+
+// ResolverWait ties a listener result to exactly the interface and revision
+// sent, even when newer zone snapshots replace queued ones.
+type ResolverWait struct {
+	ID        model.InterfaceID
+	Namespace string
+	Revision  uint64
+}
+
+// ResolverZones includes handovers waiting on listeners and all served workloads.
+func (c *Core) ResolverZones() (map[string]dns.Served, []ResolverWait) {
+	zones := map[string]dns.Served{}
+	var waiting []ResolverWait
+	for _, id := range slices.Sorted(maps.Keys(c.ifaces)) {
+		i := c.ifaces[id]
+		if i.phase != ready && (i.phase != configuring || i.dnsBy.IsZero()) {
+			continue
+		}
+		n := c.desired.Networks[i.network]
+		if n == nil {
+			continue
+		}
+		if x, ok := n.Interface(id); ok {
+			zones[i.ns] = dns.ServedFor(n, x)
+			if !i.dnsBy.IsZero() {
+				waiting = append(waiting, ResolverWait{id, i.ns, n.Revision})
+			}
+		}
+	}
+	return zones, waiting
+}
+
+// ResolverDone ignores results superseded by teardown or a newer revision.
+func (c *Core) ResolverDone(w ResolverWait, err error) {
+	i := c.ifaces[w.ID]
+	if i == nil || i.phase.tearingDown() || i.dnsBy.IsZero() || i.dnsRevision != w.Revision {
+		return
+	}
+	i.dnsErr = err
+	i.dnsReady = err == nil
+	if err == nil {
+		c.ns[i.ns].dirty = true
+	}
+}
+
+func (i *iface) clearDNS() {
+	i.dnsBy, i.dnsRevision, i.dnsReady, i.dnsErr = time.Time{}, 0, false, nil
+}
+
+func (c *Core) failHandover(i *iface, err error) {
+	i.clearDNS()
+	if i.phase == configuring {
+		c.abort(i, err)
+		return
+	}
+	// A retry cannot tear down a workload already handed over.
+	for _, req := range i.waiting {
+		c.emit(Reply{Request: req, Err: errors.Join(ErrAttachFailed, err)})
+	}
+	i.waiting = nil
 }

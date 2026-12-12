@@ -58,7 +58,7 @@ type Prober interface {
 
 // Resolver serves each namespace's stub resolver.
 type Resolver interface {
-	Sync(zones map[string]dns.Served, settled bool)
+	Sync(zones map[string]dns.Served, settled bool) map[string]error
 }
 
 // EgressHost keeps the host's egress filter blocking what no egress link
@@ -123,17 +123,10 @@ type Daemon struct {
 	stats    agentcore.Stats
 
 	// resolverDirty marks zones that need recomputing; syncs carries the
-	// latest set to the goroutine applying them. Each set sent takes the
-	// next of resolverSeq, and resolved is the latest one applied.
+	// latest set to the goroutine applying them.
 	resolverDirty bool
 	resolverGen   uint64
 	syncs         chan resolverSync
-	resolverSeq   uint64
-	resolved      uint64
-	// awaitingResolver holds attach replies until the sync that opens
-	// their namespaces' resolver sockets has run; seq 0 marks one no sync
-	// has carried yet.
-	awaitingResolver []heldReply
 	// egressSyncs carries the latest relay set to the goroutine refreshing
 	// the filter; egressSent records that one has gone.
 	egressGen    uint64
@@ -186,12 +179,7 @@ func New(cfg Config, core *agentcore.Core, kern kernel.Kernel, cp ControlPlane, 
 type resolverSync struct {
 	zones   map[string]dns.Served
 	settled bool
-	seq     uint64
-}
-
-type heldReply struct {
-	reply agentcore.Reply
-	seq   uint64
+	waiting []agentcore.ResolverWait
 }
 
 // Up closes once the daemon has adopted what the journal and kernel hold.
@@ -209,6 +197,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("observing the kernel: %w", err)
 	}
+	if d.Resolver != nil {
+		d.core.EnableResolver()
+	}
 	d.core.Start(d.now(), entries, snap)
 	d.log.Info().Int("journaled", len(entries)).Int("namespaces", len(snap.Namespaces)).Msg("agent started")
 	d.drive()
@@ -221,27 +212,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		go d.egressLoop(ctx)
 	}
 	if d.Resolver != nil {
-		go func() {
-			// A socket that failed to open, as on an address not yet
-			// configured, gets another try at the next sync or tick.
-			tick := time.NewTicker(10 * time.Second)
-			defer tick.Stop()
-			var last *resolverSync
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case s := <-d.syncs:
-					last = &s
-				case <-tick.C:
-				}
-				if last != nil {
-					d.Resolver.Sync(last.zones, last.settled)
-					seq := last.seq
-					d.post(func() { d.resolverRan(seq) })
-				}
-			}
-		}()
+		go d.serveZones(ctx)
 	}
 	if d.prober != nil {
 		go d.prober.Receive(d.probeReply)
@@ -432,40 +403,43 @@ func (d *Daemon) syncResolver() {
 		return
 	}
 	d.resolverDirty, d.resolverGen = false, gen
-	zones := map[string]dns.Served{}
-	desired := d.core.Desired()
-	for _, li := range d.core.Interfaces() {
-		if !li.Ready {
-			continue
-		}
-		if n, x, ok := desired.Interface(li.Interface); ok {
-			zones[li.Namespace] = dns.ServedFor(n, x)
-		}
-	}
-	d.resolverSeq++
-	for i := range d.awaitingResolver {
-		if d.awaitingResolver[i].seq == 0 {
-			d.awaitingResolver[i].seq = d.resolverSeq
-		}
-	}
+	zones, waiting := d.core.ResolverZones()
 	select {
 	case <-d.syncs:
 	default:
 	}
-	d.syncs <- resolverSync{zones: zones, settled: gen > 0, seq: d.resolverSeq}
+	d.syncs <- resolverSync{zones: zones, settled: gen > 0, waiting: waiting}
 }
 
-// resolverRan answers the attach calls whose resolver sockets the sync seq
-// opened, or tried to: a socket that failed retries at the next tick.
-func (d *Daemon) resolverRan(seq uint64) {
-	d.resolved = max(d.resolved, seq)
-	d.awaitingResolver = slices.DeleteFunc(d.awaitingResolver, func(h heldReply) bool {
-		if h.seq == 0 || h.seq > d.resolved {
-			return false
+// serveZones retries just the latest snapshot. Healthy namespaces get their
+// individual results immediately, even if a sibling cannot open a socket.
+func (d *Daemon) serveZones(ctx context.Context) {
+	var last resolverSync
+	var retry <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case last = <-d.syncs:
+		case <-retry:
 		}
-		d.reply(h.reply)
-		return true
-	})
+		failed := d.Resolver.Sync(last.zones, last.settled)
+		retry = nil
+		if len(failed) > 0 {
+			delay := 10 * time.Second
+			if len(last.waiting) > 0 {
+				delay = retryFloor
+			}
+			retry = time.After(delay)
+		}
+		if waiting := last.waiting; len(waiting) > 0 {
+			d.post(func() {
+				for _, w := range waiting {
+					d.core.ResolverDone(w, failed[w.Namespace])
+				}
+			})
+		}
+	}
 }
 
 func (d *Daemon) carry(a agentcore.Action) {
@@ -497,14 +471,10 @@ func (d *Daemon) carry(a agentcore.Action) {
 		if err := d.journal.Delete(a.Interface); err != nil {
 			d.fatal = fmt.Errorf("journal delete for %s: %w", a.Interface, err)
 		}
+	case agentcore.SyncResolver:
+		d.resolverDirty = true
 	case agentcore.Reply:
 		d.resolverDirty = true
-		if d.Resolver != nil && a.Err == nil && a.Interface.Ready {
-			// A workload may resolve the moment it holds its namespace,
-			// so the reply waits for the resolver socket.
-			d.awaitingResolver = append(d.awaitingResolver, heldReply{reply: a})
-			return
-		}
 		d.reply(a)
 	case agentcore.SendRegistration:
 		if err := d.raw.Send(a.From, a.To, a.Payload[:]); err != nil {

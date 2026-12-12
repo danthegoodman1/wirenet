@@ -530,7 +530,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "attach-answered-before-resolver",
 		Breaks: "an attach is answered once its namespace's stub resolver listens, so a workload that resolves at start is answered",
-		Edits:  []Edit{{agentDaemon, "if d.Resolver != nil && a.Err == nil && a.Interface.Ready {", "if false {"}},
+		Edits:  []Edit{{agentDaemon, "d.core.EnableResolver()", ""}},
 		Catch:  []string{"agent-daemon"},
 	},
 	{
@@ -1145,7 +1145,7 @@ var Mutants = []Mutant{
 	{
 		ID:     "own-name-unset",
 		Breaks: "a member's own state carries its name",
-		Edits:  []Edit{{compileGo, "Name:       memberName(x, services),", ""}},
+		Edits:  []Edit{{compileGo, "Name:        memberName(x, services),", ""}},
 		Catch:  []string{"cp", "sim", "e2e"},
 	},
 	{

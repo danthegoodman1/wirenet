@@ -109,15 +109,18 @@ type RelayRef struct {
 
 // Interface is one interface on the host, as the agent should build it.
 type Interface struct {
-	ID         model.InterfaceID `json:"id"`
-	Service    model.ServiceID   `json:"service"`
-	Kind       Kind              `json:"kind"`
-	PublicKey  model.Key         `json:"public_key"`
-	Addr6      netip.Addr        `json:"addr6"`
-	Addr4      netip.Addr        `json:"addr4,omitzero"`
-	ListenPort uint16            `json:"listen_port"`
-	State      LeaseState        `json:"state"`
-	Expires    time.Time         `json:"expires"`
+	// ServiceName verifies name-based local retries after adoption even
+	// when this interface cannot reach its own service.
+	ServiceName string            `json:"service_name,omitempty"`
+	ID          model.InterfaceID `json:"id"`
+	Service     model.ServiceID   `json:"service"`
+	Kind        Kind              `json:"kind"`
+	PublicKey   model.Key         `json:"public_key"`
+	Addr6       netip.Addr        `json:"addr6"`
+	Addr4       netip.Addr        `json:"addr4,omitzero"`
+	ListenPort  uint16            `json:"listen_port"`
+	State       LeaseState        `json:"state"`
+	Expires     time.Time         `json:"expires"`
 	// Name is the interface's own DNS name under the network's domain,
 	// member.service, when it holds a member name.
 	Name string `json:"name,omitempty"`

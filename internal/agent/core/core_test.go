@@ -1694,6 +1694,18 @@ func TestAnAttachAsksForItsMemberAndAnswersWithItsName(t *testing.T) {
 		t.Fatalf("after a restart, attaching the workload as another member: %+v", other)
 	}
 	a.Member = "etcd-1"
+	if early := answers(5, a); len(early) != 1 || early[0].Err == nil {
+		t.Fatal("success before first poll")
+	}
+	n := client(3, e.Interface, e.PublicKey)
+	n.Interfaces[0].ServiceName = "etcd"
+	n.Interfaces[0].Name = "etcd-1.etcd"
+	if err := r.State(now, api.StateUpdate{Host: "h1", Generation: 3, Networks: []api.NetworkState{n}, Present: []api.NetworkRef{{Network: n.Network, Revision: n.Revision}}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drive(r, now, succeed)
+	}
 	if same := answers(5, a); len(same) != 1 || same[0].Err != nil || same[0].Interface.Interface != e.Interface {
 		t.Fatalf("after a restart, attaching the workload as its member: %+v", same)
 	}
@@ -1776,4 +1788,81 @@ func TestReadRetryDuringDetach(t *testing.T) {
 		}
 	}
 	t.Fatal(c.Pending())
+}
+
+func TestSupersededAttachCannotAnswerReady(t *testing.T) {
+	c, now := New(DefaultConfig("h1"), prng.New(1)), time.Unix(1000, 0)
+	c.Start(now, nil, kernel.Snapshot{})
+	c.Attach(now, 1, api.LocalAttach{Name: "web", Network: "n", Service: "web"})
+	for range 10 {
+		for _, action := range c.Actions(now) {
+			switch a := action.(type) {
+			case RunBatch:
+				c.BatchDone(now, a.Namespace, a.ID, len(a.Ops), nil)
+			case CallAttach:
+				if err := c.State(now, api.StateUpdate{Host: "h1", Generation: 4, Present: []api.NetworkRef{}}); err != nil {
+					t.Fatal(err)
+				}
+				id := a.Request.Interface
+				c.AttachDone(now, id, &api.AttachResponse{Interface: id, State: client(3, id, a.Request.PublicKey)}, nil)
+			case Reply:
+				if !errors.Is(a.Err, ErrAttachFailed) || a.Interface.Ready {
+					t.Fatalf("stale reply: %+v", a)
+				}
+				return
+			}
+		}
+	}
+	t.Fatal("no reply")
+}
+
+func TestAdoptedWorkloadChecksItsBinding(t *testing.T) {
+	c, now := adopted(t)
+	a := api.LocalAttach{Name: "w", Network: "net-1", Service: "svc-1"}
+	check := func(req api.LocalAttach, success bool) {
+		t.Helper()
+		c.Attach(now, 1, req)
+		for _, action := range c.Actions(now) {
+			if r, ok := action.(Reply); ok {
+				if (r.Err == nil) != success || r.Interface.Ready != success {
+					t.Fatalf("%+v answered %+v", req, r)
+				}
+				return
+			}
+		}
+		t.Fatal("no reply")
+	}
+	check(a, false)
+	if err := c.State(now, state(1, nil)); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		drive(c, now, succeed)
+	}
+	check(a, true)
+	for _, bad := range []api.LocalAttach{{Name: "w", Network: "n", Service: "another"}, {Name: "w", Network: "other", Service: "svc-1"}, {Name: "w", Network: "n", Service: "svc-1", Kind: api.Gateway}} {
+		check(bad, false)
+	}
+}
+
+func TestResolverResultCannotReviveRevokedAttach(t *testing.T) {
+	c, now := New(DefaultConfig("h1"), prng.New(1)), time.Unix(1000, 0)
+	c.EnableResolver()
+	c.Start(now, nil, kernel.Snapshot{})
+	i, run := attaching(t, c, now)
+	_, waiting := c.ResolverZones()
+	if len(waiting) != 1 {
+		t.Fatalf("resolver waits: %v", waiting)
+	}
+	if err := c.State(now, api.StateUpdate{Host: "h1", Generation: 4, Present: []api.NetworkRef{}}); err != nil {
+		t.Fatal(err)
+	}
+	c.ResolverDone(waiting[0], nil)
+	var replies []Reply
+	for range 5 {
+		replies = append(replies, run(now)...)
+	}
+	if len(replies) != 1 || !errors.Is(replies[0].Err, ErrAttachFailed) || !i.tornDown {
+		t.Fatalf("reply after loss: %+v, %v", replies, c.Pending())
+	}
 }

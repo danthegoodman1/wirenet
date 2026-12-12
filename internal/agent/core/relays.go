@@ -446,6 +446,10 @@ func (c *Core) UnderlayChanged(now time.Time) {
 func (c *Core) Tick(now time.Time) {
 	for _, id := range slices.Sorted(maps.Keys(c.ifaces)) {
 		i := c.ifaces[id]
+		if !i.dnsBy.IsZero() && !now.Before(i.dnsBy) && !i.phase.tearingDown() {
+			c.failHandover(i, errors.Join(errors.New("resolver did not start in time"), i.dnsErr))
+			continue
+		}
 		switch {
 		case (i.phase == creating || i.phase == registering) && !now.Before(i.deadline):
 			c.abort(i, errAttachTimeout)
@@ -511,6 +515,9 @@ func (c *Core) NextWake(now time.Time) time.Time {
 	soonest(c.nextWithdrawal)
 	for _, id := range slices.Sorted(maps.Keys(c.ifaces)) {
 		i := c.ifaces[id]
+		if !i.phase.tearingDown() {
+			soonest(i.dnsBy)
+		}
 		switch {
 		case i.phase == creating || i.phase == registering:
 			soonest(i.deadline)

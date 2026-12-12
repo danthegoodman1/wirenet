@@ -224,15 +224,16 @@ func Network(s Snapshot) map[model.HostID]api.NetworkState {
 			reached[x.Host] = map[model.ServiceID]bool{}
 		}
 		iface := api.Interface{
-			ID:         x.ID,
-			Service:    x.Service,
-			Kind:       x.Kind,
-			PublicKey:  x.PublicKey,
-			Addr6:      x.Addr6,
-			Addr4:      x.Addr4,
-			ListenPort: x.ListenPort,
-			State:      x.State,
-			Name:       memberName(x, services),
+			ServiceName: services[x.Service].Name,
+			ID:          x.ID,
+			Service:     x.Service,
+			Kind:        x.Kind,
+			PublicKey:   x.PublicKey,
+			Addr6:       x.Addr6,
+			Addr4:       x.Addr4,
+			ListenPort:  x.ListenPort,
+			State:       x.State,
+			Name:        memberName(x, services),
 		}
 		if x.State == api.Live {
 			for _, y := range connected {
