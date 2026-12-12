@@ -83,10 +83,11 @@ type Server struct {
 	// starts, only the committer uses it.
 	durable uint64
 
-	regs     chan relaycore.Registration
-	snapshot chan struct{}
-	rebind   chan struct{}
-	ready    chan struct{}
+	regs       chan relaycore.Registration
+	snapshot   chan struct{}
+	rebind     chan struct{}
+	readerLost chan struct{}
+	ready      chan struct{}
 }
 
 type sock struct {
@@ -112,12 +113,13 @@ func New(cfg Config, cp ControlPlane, dir string, m *Metrics, log zerolog.Logger
 	t.Restore(st, regs)
 	s := &Server{
 		cfg: cfg, cp: cp, disk: disk, log: log, m: m, table: t, waiting: map[uint64][]byte{},
-		socks:    map[netip.AddrPort]*sock{},
-		durable:  st.Generation,
-		regs:     make(chan relaycore.Registration, 4096),
-		snapshot: make(chan struct{}, 1),
-		rebind:   make(chan struct{}, 1),
-		ready:    make(chan struct{}),
+		socks:      map[netip.AddrPort]*sock{},
+		durable:    st.Generation,
+		regs:       make(chan relaycore.Registration, 4096),
+		snapshot:   make(chan struct{}, 1),
+		rebind:     make(chan struct{}, 1),
+		readerLost: make(chan struct{}, 1),
+		ready:      make(chan struct{}),
 	}
 	m.attach(s)
 	log.Info().Uint64("generation", st.Generation).Int("ports", len(st.Ports)).Int("logged", len(regs)).Msg("relay state restored")
@@ -144,8 +146,7 @@ func (s *Server) Run(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("probe port: %w", err)
 		}
-		go s.answerProbes(probe)
-		defer probe.conn.Close()
+		wg.Go(func() { s.serveProbes(ctx, probe) })
 	}
 	// The restored table is the state file from here on.
 	notify(s.snapshot)
@@ -244,6 +245,10 @@ func (s *Server) binder(ctx context.Context, failed bool) {
 		case <-ctx.Done():
 			return
 		case <-s.rebind:
+		case <-s.readerLost:
+			// Avoid a hot rebind loop on persistent receive errors.
+			failed = true
+			continue
 		case <-retry.C:
 			if !failed {
 				continue
@@ -371,6 +376,7 @@ func (s *Server) serve(k *sock) {
 	for {
 		n, err := k.pc.ReadBatch(rms, 0)
 		if err != nil {
+			s.lostReader(k, err)
 			return
 		}
 		s.m.readBatch.Observe(float64(n))
@@ -423,23 +429,42 @@ func (s *Server) serve(k *sock) {
 	}
 }
 
+// lostReader retires only its own socket. A bind or shutdown may already
+// have removed it and another reader may now own the address.
+func (s *Server) lostReader(k *sock, err error) {
+	s.smu.Lock()
+	if s.socks[k.local] != k {
+		s.smu.Unlock()
+		return
+	}
+	delete(s.socks, k.local)
+	k.conn.Close()
+	s.m.ports.Set(float64(len(s.socks)))
+	s.m.unbound.Inc()
+	s.smu.Unlock()
+	s.log.Error().Err(err).Stringer("port", k.local).Msg("reader stopped, retrying bind")
+	notify(s.readerLost)
+}
+
 func (s *Server) write(from netip.AddrPort, msgs []ipv4.Message) {
 	k := s.sockFor(from)
 	if k == nil {
 		s.m.writeFailed.Add(float64(len(msgs)))
 		return
 	}
-	var bytes int
-	for _, m := range msgs {
-		bytes += len(m.Buffers[0])
-	}
 	sent := 0
 	for sent < len(msgs) {
 		n, err := k.pc.WriteBatch(msgs[sent:], 0)
+		if n > 0 {
+			sent += n
+		}
 		if err != nil || n <= 0 {
 			break
 		}
-		sent += n
+	}
+	var bytes int
+	for _, m := range msgs[:sent] {
+		bytes += len(m.Buffers[0])
 	}
 	s.m.forwarded.Add(float64(sent))
 	s.m.forwardedBytes.Add(float64(bytes))
@@ -593,21 +618,47 @@ func (s *Server) writeSnapshot() error {
 	return nil
 }
 
-// answerProbes echoes probes on the probe port, up to the relay-wide cap.
-func (s *Server) answerProbes(k *sock) {
+// serveProbes replaces a failed probe socket without resetting its rate
+// limit. Cancellation wakes both a blocked read and a pending retry.
+func (s *Server) serveProbes(ctx context.Context, k *sock) {
 	probes := relaycore.NewProbes(s.cfg.Core)
 	buf := make([]byte, 64)
 	for {
-		n, from, err := k.conn.ReadFromUDPAddrPort(buf)
-		if err != nil {
-			return
+		conn := k.conn
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
+		for {
+			n, from, err := k.conn.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				if ctx.Err() == nil {
+					s.log.Error().Err(err).Msg("probe reader stopped")
+				}
+				break
+			}
+			switch reply, reason := probes.Reply(time.Now(), buf[:n]); {
+			case reply != nil:
+				if _, err := k.conn.WriteToUDPAddrPort(reply, from); err == nil {
+					s.m.probes.Inc()
+				} else {
+					s.m.writeFailed.Inc()
+				}
+			case reason == relaycore.Limited:
+				s.m.probesLimited.Inc()
+			}
 		}
-		switch reply, reason := probes.Reply(time.Now(), buf[:n]); {
-		case reply != nil:
-			k.conn.WriteToUDPAddrPort(reply, from)
-			s.m.probes.Inc()
-		case reason == relaycore.Limited:
-			s.m.probesLimited.Inc()
+		stop()
+		k.conn.Close()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(s.cfg.RebindEvery):
+			}
+			next, err := s.listen(s.cfg.Probe)
+			if err == nil {
+				k = next
+				break
+			}
+			s.log.Error().Err(err).Msg("retrying probe bind")
 		}
 	}
 }

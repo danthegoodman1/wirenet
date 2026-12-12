@@ -227,8 +227,12 @@ func (c *Core) planReconcile(now time.Time, st *nsState, i *iface) []kernel.Op {
 				u.Endpoint, need = tp.endpoint, true
 			}
 		case chosen != tp.endpoint:
-			// The desired path moved, as on failover.
-			u.Endpoint, need = tp.endpoint, true
+			// A healthy roam wins over a change in preference.
+			if inst.Endpoint != chosen && slices.Contains(tp.accept, inst.Endpoint) {
+				st.chosen[key] = tp.endpoint
+			} else {
+				u.Endpoint, need = tp.endpoint, true
+			}
 		case inst.Endpoint.IsValid() && !slices.Contains(tp.accept, inst.Endpoint):
 			// A roam to an endpoint no current path names, such as a port
 			// an edge gave up, strands the peer; a roam between the

@@ -193,6 +193,9 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 		key := [2]model.InterfaceID{e.A, e.B}
 		switch {
 		case want[key]:
+			if len(e.Ports) == 0 && !e.Dormant.IsZero() {
+				return holdings{}, missingPath(n)
+			}
 			have[key] = true
 			if !e.Dormant.IsZero() {
 				e.Dormant = time.Time{}
@@ -237,6 +240,9 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 		if have[key] || byID[key[0]].State != api.Live || byID[key[1]].State != api.Live {
 			continue
 		}
+		if len(relays) == 0 {
+			return holdings{}, missingPath(n)
+		}
 		e := store.Edge{Network: n.ID, A: key[0], B: key[1], Created: now}
 		if e.SecretAB, err = model.NewSecret(p.Rand); err != nil {
 			return holdings{}, err
@@ -258,6 +264,10 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 		touched = append(touched, relayIDs(e)...)
 	}
 	return h, bumpRelays(tx, touched)
+}
+
+func missingPath(n *store.Network) error {
+	return apiErr(api.CodeConflict, "network %s needs a relay to connect interfaces on different hosts", n.Name)
 }
 
 // expireDormant deletes edges dormant for a port quarantine. Their ports

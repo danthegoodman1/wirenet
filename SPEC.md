@@ -137,6 +137,8 @@ The namespace is the unit of isolation, so the model applies wherever a workload
 
 ### The relay
 
+A failed receive retires only the reader’s own socket. The binder retries a still-desired port on its next retry tick. Probe reads have the same recovery interval. Forwarded bytes count only the messages sent.
+
 A relay forwards outer UDP packets. **One port per directed policy edge**, on every relay in the network's set, so the port a packet arrives on names its sender. Each direction learns one endpoint from the packets arriving on its own port:
 
 ```text
@@ -175,7 +177,7 @@ Consequences:
 - **No crypto, no conntrack, no per-flow state.** One table lookup, one endpoint record, and a send. Reads and writes must be batched through `recvmmsg`/`sendmmsg`: a per-packet syscall loop overflows its receive queue and carries less traffic than a terminating gateway, which removes the reason to relay at all.
 - **An endpoint change is admitted only by an authenticated registration datagram.** The agent sends one to every relay in the network's set, carrying a monotonic counter and a MAC over it *plus the relay's advertised address and port*, which name the direction. Three properties the design depends on:
   - **The key is derived per relay**, from the direction's secret and that relay's identity, and each relay receives only its own. A single shared secret would let a compromised relay compute valid registrations for its peers by naming their address in the MAC. The control plane mints a secret per direction when it creates an edge, pushes each relay its derived key in the port table, and gives the sending interface's agent the secret, from which it derives every relay's key.
-  - **The counter survives restarts at both ends.** The relay persists the highest counter it has accepted per direction; the agent's counter is its clock in milliseconds, kept rising within a run. Otherwise a relay restart reopens replay, and an agent restart locks the agent out of its own direction.
+  - **The counter survives restarts at both ends.** The relay persists the highest counter it has accepted per direction; the agent durably reserves a block of 65,536 counters before sending from it and skips the whole block on restart. Its clock in milliseconds remains a floor for upgrades. A reservation write failure stops dispatch. Otherwise a relay restart reopens replay, and an agent restart locks the agent out of its own direction.
   - **It is sent on change, not only on a timer.** The periodic interval is 25 seconds, under common NAT UDP timeouts and the figure `wg(8)` recommends for keepalive, because on the relay path this datagram is the only thing holding the NAT mapping open. A periodic send alone would leave recovery waiting up to that long after a resume or an address change, so the agent also sends at once when an underlay address changes, at most once a second; a change inside that second sends when it ends, so the address the host settles on registers. An IPv4 registration carries a zero UDP checksum, which IPv4 allows (RFC 768), since the agent cannot know which source address the kernel will pick after a change. The steady cost is edges × relays ÷ interval.
 
   The datagram is 32 bytes:
@@ -222,6 +224,8 @@ Edge ports are allocated on **every** relay in a network's set up front, because
 A race costs at most one WireGuard handshake retry, 5 seconds. Where every send of a withdrawal is lost, or the agent restarts before withdrawing, including a restart that spans the dormancy, after which no desired state names the peer's secret, the relay keeps the endpoint, and the returning sender's first initiation can reach the device before its peer does. An installed relay peer whose secret or relay ports change claims at once, as when its edge was made anew on its old ports while the agent was cut off. Nothing waits on a withdrawal, so none can stall a namespace. An edge dormant for a port quarantine is deleted, and its ports are free at once, since nothing has sent to them meanwhile.
 
 ### Paths
+
+A network without relays supports co-located pairs. A transaction that would require a new cross-host edge in it fails with a conflict. Old remote edges without usable ports supply no peer. A change in relay health schedules an observation of affected devices, including those whose preferred path stays the same. A healthy roam stays put. A roam to a failed path moves to a survivor when one exists.
 
 An interface reaches a peer by one of three paths, chosen by setting the peer's endpoint. Keys, addresses, and policy are identical in all three, so the path is an optimization rather than a mode.
 

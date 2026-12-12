@@ -46,17 +46,18 @@ type mapping struct {
 // hostNode is one host: a kernel, an agent that crashes and restarts, a
 // journal that survives both, and a NAT in front of it.
 type hostNode struct {
-	w       *World
-	idx     int
-	id      model.HostID
-	name    string
-	kernel  *kmodel.Kernel
-	journal map[model.InterfaceID]agentcore.JournalEntry
-	cfg     agentcore.Config
-	core    *agentcore.Core
-	up      bool
-	inc     int
-	pollSeq int
+	reserved uint64
+	w        *World
+	idx      int
+	id       model.HostID
+	name     string
+	kernel   *kmodel.Kernel
+	journal  map[model.InterfaceID]agentcore.JournalEntry
+	cfg      agentcore.Config
+	core     *agentcore.Core
+	up       bool
+	inc      int
+	pollSeq  int
 
 	public  netip.Addr
 	nat     map[uint16]*mapping
@@ -123,6 +124,7 @@ func (h *hostNode) start() {
 	if h.w.debugNS != "" {
 		h.core.Debug = func(line string) { h.w.logf("%s %s", h.name, line) }
 	}
+	h.core.RestoreCounter(h.reserved)
 	h.core.Start(h.w.now(), entries, snap)
 	h.w.logf("%s agent starts (incarnation %d, %d journaled, %d namespaces)", h.name, h.inc, len(entries), len(snap.Namespaces))
 	inc := h.inc
@@ -267,6 +269,8 @@ func (h *hostNode) carry(a agentcore.Action) {
 			delete(h.requests, a.Request)
 			h.w.loop.After(0, func() { cb(a.Interface, a.Err) })
 		}
+	case agentcore.ReserveCounters:
+		h.reserved = a.Through
 	case agentcore.SendRegistration:
 		payload := a.Payload
 		h.sendUnderlay(a.From, a.To, packet{reg: &payload})

@@ -172,7 +172,7 @@ flowchart LR
 
 Every relay in a network's set carries traffic. Each edge sends through the relay with the highest rendezvous-hash weight for its two interfaces, among those its agent's probes find up. Both ends compute the same weights, so they choose the same relay, and a network's edges spread evenly over its relays.
 
-The relay batches reads and writes with `recvmmsg` and `sendmmsg` and keeps no crypto, conntrack or per-flow state. Two interfaces on the same host skip it over loopback, still encrypted.
+The relay batches reads and writes with `recvmmsg` and `sendmmsg` and keeps no crypto, conntrack or per-flow state. Two interfaces on the same host skip it over loopback, still encrypted. A network without relays rejects changes that require a cross-host path. Keep the agent journal across restarts, including the counter reservation file.
 
 ### Failover
 

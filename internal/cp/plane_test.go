@@ -1120,3 +1120,37 @@ func TestEveryExpiryBatchChecksTheHeartbeat(t *testing.T) {
 		}
 	})
 }
+
+func TestRemoteEdgesRequireTransport(t *testing.T) {
+	eachStore(t, func(t *testing.T, f *fixture) {
+		f.network(api.CreateNetwork{Name: "n"})
+		f.service("n", "a", false)
+		f.service("n", "b", false)
+		f.attach("h1", "n", "a")
+		b, _ := f.attach("h2", "n", "b")
+		check := func(err error) {
+			t.Helper()
+			var ae *api.Error
+			if !errors.As(err, &ae) || ae.Code != api.CodeConflict {
+				t.Fatalf("want placement conflict, got %v", err)
+			}
+		}
+		check(f.tryUpdate(func(tx store.Tx) error {
+			_, err := f.p.CreateRule(tx, f.now, Global(), "n", api.CreateRule{From: "a", To: "b", Proto: model.TCP, Ports: model.PortRange{Lo: 42, Hi: 42}})
+			return err
+		}))
+		f.update(func(tx store.Tx) error { return f.p.Revoke(tx, f.now, b.ID) })
+		f.rule("n", "a", "b", model.TCP, 42)
+		f.attach("h1", "n", "b") // Same-host traffic needs no relays.
+		id, _ := model.NewID(model.InterfacePrefix, f.rng)
+		priv, _ := model.NewPrivateKey(f.rng)
+		h := f.host("h3")
+		check(f.tryUpdate(func(tx store.Tx) error {
+			_, _, err := f.p.Attach(tx, f.now, h, api.AttachRequest{Interface: model.InterfaceID(id), Network: "n", Service: "b", PublicKey: priv.Public(), ListenPort: 40005})
+			return err
+		}))
+		if len(f.state("h3").Networks) != 0 {
+			t.Fatal("placement failure left state behind")
+		}
+	})
+}

@@ -153,7 +153,12 @@ func TestALongPollWakesOnTheCommitThatConcernsIt(t *testing.T) {
 	eachStore(t, func(t *testing.T, open func() store.Store) {
 		e := newEnv(t, open(), testConfig())
 		r := prng.New(1)
-		must(e.admin.CreateNetwork(e.ctx, api.CreateNetwork{Name: "prod"}))
+		relayCreds := must(e.admin.CreateRelay(e.ctx, api.CreateRelay{
+			Name:      "r1",
+			Addresses: []api.RelayAddress{{Local: netip.MustParseAddr("10.0.0.1"), Advertised: netip.MustParseAddr("198.51.100.1")}},
+			PortLo:    20000, PortHi: 20099, ProbePort: 19999,
+		}))
+		must(e.admin.CreateNetwork(e.ctx, api.CreateNetwork{Name: "prod", Relays: []model.RelayID{model.RelayID(relayCreds.ID)}}))
 		must(e.admin.CreateService(e.ctx, "prod", api.CreateService{Name: "web"}))
 		must(e.admin.CreateService(e.ctx, "prod", api.CreateService{Name: "db"}))
 		must(e.admin.CreateRule(e.ctx, "prod", api.CreateRule{From: "web", To: "db", Proto: model.TCP, Ports: model.PortRange{Lo: 5432, Hi: 5432}}))
@@ -310,7 +315,12 @@ func TestAReplicaWakesForAnotherReplicasCommit(t *testing.T) {
 	a := newEnv(t, pgtest.OpenDSN(t, dsn), testConfig())
 	b := newEnv(t, pgtest.OpenDSN(t, dsn), testConfig())
 	r := prng.New(4)
-	must(a.admin.CreateNetwork(a.ctx, api.CreateNetwork{Name: "prod"}))
+	relayCreds := must(a.admin.CreateRelay(a.ctx, api.CreateRelay{
+		Name:      "r1",
+		Addresses: []api.RelayAddress{{Local: netip.MustParseAddr("10.0.0.1"), Advertised: netip.MustParseAddr("198.51.100.1")}},
+		PortLo:    20000, PortHi: 20099, ProbePort: 19999,
+	}))
+	must(a.admin.CreateNetwork(a.ctx, api.CreateNetwork{Name: "prod", Relays: []model.RelayID{model.RelayID(relayCreds.ID)}}))
 	must(a.admin.CreateService(a.ctx, "prod", api.CreateService{Name: "web"}))
 	must(a.admin.CreateRule(a.ctx, "prod", api.CreateRule{From: "web", To: "web", Proto: model.TCP, Ports: model.PortRange{Lo: 80, Hi: 80}}))
 	creds1 := must(a.admin.CreateHost(a.ctx, api.CreateHost{Name: "h1"}))

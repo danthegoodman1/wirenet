@@ -188,7 +188,7 @@ func TestAnAttachRetriedWithReplaceReturnsItsInterface(t *testing.T) {
 
 func TestMembersReachTheStateTheirPeersHold(t *testing.T) {
 	eachStore(t, func(t *testing.T, f *fixture) {
-		f.network(api.CreateNetwork{Name: "shop", Prefix4: netip.MustParsePrefix("10.9.0.0/16")})
+		f.network(api.CreateNetwork{Name: "shop", Relays: []model.RelayID{f.relay("r")}, Prefix4: netip.MustParsePrefix("10.9.0.0/16")})
 		etcd := f.service("shop", "etcd", true)
 		f.service("shop", "app", false)
 		f.rule("shop", "app", "etcd", model.TCP, 2379)

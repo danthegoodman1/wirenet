@@ -72,6 +72,9 @@ func (soloCP) HostState(ctx context.Context, _ uint64, _ time.Duration) (api.Sta
 
 type memJournal struct{}
 
+func (memJournal) LoadCounter() (uint64, error) { return 0, nil }
+func (memJournal) ReserveCounters(uint64) error { return nil }
+
 func (memJournal) Load() ([]agentcore.JournalEntry, error) { return nil, nil }
 func (memJournal) Write(agentcore.JournalEntry) error      { return nil }
 func (memJournal) Delete(model.InterfaceID) error          { return nil }

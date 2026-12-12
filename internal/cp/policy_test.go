@@ -202,7 +202,7 @@ func TestEachScopeListsThePairsItCovers(t *testing.T) {
 // one to the other on the sandboxes' host.
 func TestAHostLearnsTheAddressesOfServicesNoneOfItsInterfacesReach(t *testing.T) {
 	eachStore(t, func(t *testing.T, f *fixture) {
-		f.network(api.CreateNetwork{Name: "n", Prefix4: netip.MustParsePrefix("10.42.0.0/16")})
+		f.network(api.CreateNetwork{Name: "n", Relays: []model.RelayID{f.relay("r")}, Prefix4: netip.MustParsePrefix("10.42.0.0/16")})
 		db := f.service("n", "db", true)
 		box := f.service("n", "box", false)
 		other := f.service("n", "other", false)

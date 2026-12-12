@@ -350,11 +350,16 @@ func (c *Core) tpeer(self model.InterfaceID, p api.Peer) tpeer {
 		tp.accept = []netip.AddrPort{tp.endpoint}
 		return tp
 	}
-	for _, rp := range p.Relays {
-		tp.accept = append(tp.accept, rp.Send)
-	}
-	if rp, ok := c.edgeRelay(self, p); ok {
-		tp.endpoint = rp.Send
+	if best, ok := c.edgeRelay(self, p); ok {
+		tp.endpoint = best.Send
+		// When every path is down, preserve roaming until a path returns.
+		h := c.relays[best.Relay]
+		allDown := h != nil && !h.up
+		for _, rp := range p.Relays {
+			if health := c.relays[rp.Relay]; allDown || health == nil || health.up {
+				tp.accept = append(tp.accept, rp.Send)
+			}
+		}
 	}
 	return tp
 }

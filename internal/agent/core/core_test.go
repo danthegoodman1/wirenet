@@ -43,7 +43,7 @@ func state(rev uint64, relays []api.RelayRef, peers ...api.Peer) api.StateUpdate
 }
 
 // drive carries out the core's actions once: batches complete with the
-// error fail returns, observations find the namespace gone, and probes to
+// error fail returns, observations read the current ready device or find a lost one, and probes to
 // relays in up are answered. It returns the batches it ran.
 func drive(c *Core, now time.Time, fail func(RunBatch) error, up ...model.RelayID) []RunBatch {
 	var ran []RunBatch
@@ -57,7 +57,16 @@ func drive(c *Core, now time.Time, fail func(RunBatch) error, up ...model.RelayI
 				c.BatchDone(now, a.Namespace, a.ID, len(a.Ops), nil)
 			}
 		case Observe:
-			c.Observed(now, kernel.Namespace{Name: a.Namespace}, kernel.ErrNoNamespace)
+			st := c.ns[a.Namespace]
+			if i := c.ifaces[st.iface]; i != nil && i.phase == ready && st.device {
+				dev := kernel.Device{Name: c.cfg.Device, PublicKey: i.pub, HasKey: true, ListenPort: i.port}
+				for _, p := range st.peers {
+					dev.Peers = append(dev.Peers, p)
+				}
+				c.Observed(now, kernel.Namespace{Name: a.Namespace, Devices: []kernel.Device{dev}}, nil)
+			} else {
+				c.Observed(now, kernel.Namespace{Name: a.Namespace}, kernel.ErrNoNamespace)
+			}
 		case SendProbe:
 			if slices.Contains(up, a.Relay) {
 				c.ProbeReply(now, a.Relay, a.Nonce)
@@ -1864,5 +1873,62 @@ func TestResolverResultCannotReviveRevokedAttach(t *testing.T) {
 	}
 	if len(replies) != 1 || !errors.Is(replies[0].Err, ErrAttachFailed) || !i.tornDown {
 		t.Fatalf("reply after loss: %+v, %v", replies, c.Pending())
+	}
+}
+
+func TestFailedRelayLosesEvenRoamedEndpoints(t *testing.T) {
+	c, now := spread(t, 1, "r1", "r2")
+	step := func(up ...model.RelayID) {
+		for range 10 {
+			now = now.Add(c.cfg.ProbeEvery)
+			c.Tick(now)
+			drive(c, now, succeed, up...)
+		}
+	}
+	step("r1", "r2")
+	chosen := relayOf(c, 1)[0]
+	st := c.ns["wirenet-0"]
+	p := st.peers[model.Key{100}]
+	p.Endpoint = ap("192.0.2.2:7000")
+	if chosen == "r2" {
+		p.Endpoint = ap("192.0.2.1:7000")
+	}
+	report := func() {
+		c.Observed(now, kernel.Namespace{Name: "wirenet-0", Devices: []kernel.Device{{Name: c.cfg.Device, PublicKey: model.Key{20}, HasKey: true, ListenPort: 40000, Peers: []kernel.Peer{p}}}}, nil)
+	}
+	report()
+	step("r1", "r2")
+	roamed := relayOf(c, 1)[0]
+	step(chosen)
+	after := relayOf(c, 1)[0]
+	report()
+	step(chosen)
+
+	if chosen == roamed || after != chosen || relayOf(c, 1)[0] != chosen {
+		t.Fatalf("choice %s, healthy roam %s, failed over to %s", chosen, roamed, after)
+	}
+}
+
+func TestRegistrationCounterSkipsReservedBlocksAfterRestart(t *testing.T) {
+	c, now := adopted(t)
+	for range 100 {
+		c.nextCounter(now)
+	}
+	var floor uint64
+	for _, a := range c.Actions(now) {
+		if reserve, ok := a.(ReserveCounters); ok {
+			if floor != 0 {
+				t.Fatal("reserved for every packet")
+			}
+			floor = reserve.Through
+		}
+	}
+	if floor < c.counter {
+		t.Fatal("no durable block requested")
+	}
+	r, _ := adopted(t)
+	r.RestoreCounter(floor)
+	if v := r.nextCounter(now.Add(-time.Hour)); v <= floor {
+		t.Fatalf("counter %d reused after %d", v, floor)
 	}
 }

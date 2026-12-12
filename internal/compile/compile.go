@@ -389,7 +389,9 @@ func peer(x, y store.Interface, links Links, edges map[[2]model.InterfaceID]stor
 			p.Relays = append(p.Relays, api.RelayPath{Relay: id, Send: netip.AddrPortFrom(adv, port)})
 		}
 	}
-	return p, true
+	// Older stores may contain edges without a usable relay. Never
+	// advertise a peer that cannot be routed.
+	return p, len(p.Relays) > 0
 }
 
 func advertised(r store.Relay, local netip.Addr) (netip.Addr, bool) {

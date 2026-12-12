@@ -113,6 +113,12 @@ func (c *Core) relaysChanged(ids map[model.RelayID]bool) {
 		n, ok := c.desired.Networks[i.network]
 		if ok && slices.ContainsFunc(n.Relays, func(r api.RelayRef) bool { return ids[r.Relay] }) {
 			st.dirty = true
+			// WireGuard may have moved a peer to any of its paths since the
+			// last observation. Read the actual device before deciding which
+			// of its endpoints need changing.
+			if (i.phase == ready || i.phase == configuring) && len(st.relayed) > 0 {
+				st.readDue = true
+			}
 		}
 	}
 }
@@ -421,12 +427,19 @@ func (c *Core) register(now time.Time, st *nsState, want func(model.Key, netip.A
 	return sent
 }
 
-// nextCounter derives a registration counter from the clock, so it survives
-// an agent restart, and keeps it rising within a run.
+// RestoreCounter skips every counter the previous process could have sent.
+// The driver calls it before Start.
+func (c *Core) RestoreCounter(through uint64) {
+	c.counter, c.reserved = through, through
+}
+
+// nextCounter keeps the wall clock as a floor for upgrades from agents
+// without a journaled counter. A burst can run ahead of the clock.
 func (c *Core) nextCounter(now time.Time) uint64 {
-	v := uint64(now.UnixMilli())
-	if v <= c.counter {
-		v = c.counter + 1
+	v := max(uint64(max(now.UnixMilli(), 0)), c.counter+1)
+	if v > c.reserved {
+		c.reserved = v + (1 << 16) - 1
+		c.emit(ReserveCounters{Through: c.reserved})
 	}
 	c.counter = v
 	return v

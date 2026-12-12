@@ -161,6 +161,12 @@ type Reply struct {
 	Err       error
 }
 
+// ReserveCounters persists a block before the first packet using it.
+// A persistence failure must stop dispatch of all later actions.
+type ReserveCounters struct{ Through uint64 }
+
+func (ReserveCounters) isAction() {}
+
 // SendRegistration sends a registration datagram from a device's listen
 // port, so the NAT mapping it opens is the one WireGuard's traffic uses.
 type SendRegistration struct {
@@ -409,15 +415,16 @@ type Core struct {
 	desired  *api.HostState
 	// synced records a poll answered since start; until then, interfaces
 	// adopted from the kernel keep what they hold.
-	synced  bool
-	ifaces  map[model.InterfaceID]*iface
-	ns      map[string]*nsState
-	relays  map[model.RelayID]*relayHealth
-	badPort map[uint16]bool
-	actions []Action
-	batches uint64
-	counter uint64
-	nonce   uint64
+	synced   bool
+	ifaces   map[model.InterfaceID]*iface
+	ns       map[string]*nsState
+	relays   map[model.RelayID]*relayHealth
+	badPort  map[uint16]bool
+	actions  []Action
+	batches  uint64
+	counter  uint64
+	reserved uint64
+	nonce    uint64
 	// nextRelease is when releases the control plane failed to take are
 	// sent again.
 	nextRelease  time.Time

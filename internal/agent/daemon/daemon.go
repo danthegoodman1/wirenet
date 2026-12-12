@@ -37,6 +37,8 @@ type ControlPlane interface {
 // Journal persists entries durably.
 type Journal interface {
 	Load() ([]agentcore.JournalEntry, error)
+	LoadCounter() (uint64, error)
+	ReserveCounters(uint64) error
 	Write(agentcore.JournalEntry) error
 	Delete(model.InterfaceID) error
 }
@@ -189,6 +191,11 @@ func (d *Daemon) Up() <-chan struct{} { return d.up }
 // journal write fails, which leaves the core unable to trust its record.
 func (d *Daemon) Run(ctx context.Context) error {
 	d.ctx = ctx
+	through, err := d.journal.LoadCounter()
+	if err != nil {
+		return fmt.Errorf("registration counter: %w", err)
+	}
+	d.core.RestoreCounter(through)
 	entries, err := d.journal.Load()
 	if err != nil {
 		return fmt.Errorf("journal: %w", err)
@@ -476,6 +483,10 @@ func (d *Daemon) carry(a agentcore.Action) {
 	case agentcore.Reply:
 		d.resolverDirty = true
 		d.reply(a)
+	case agentcore.ReserveCounters:
+		if err := d.journal.ReserveCounters(a.Through); err != nil {
+			d.fatal = fmt.Errorf("reserve registration counters: %w", err)
+		}
 	case agentcore.SendRegistration:
 		if err := d.raw.Send(a.From, a.To, a.Payload[:]); err != nil {
 			d.m.registrations.WithLabelValues("error").Inc()
