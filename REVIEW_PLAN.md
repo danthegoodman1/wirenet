@@ -190,7 +190,7 @@ For each phase, add a failing regression first. Check simulator properties indep
 | Complete | Decision | 8B · Specify the runtime contract | `POST /v1/quiesce` and `wirenetctl quiesce` release the name once, keep the workload running and return the same absolute deadline on retry. Final detach stays immediate. |
 | Complete | Work | 8C · Separate selection from teardown | `Plane.Quiesce`, migration 0008, `compile.Network` and `Core.target` keep the return path through the deadline. `TestQuiesceDeadlineAndRevocation` covers forced termination, cutover and name reuse. |
 | Complete | Test | 8D · Verify real flows | `TestAReplacedBackendKeepsItsConnectionsUntilTheGracePeriodEnds` checks dual-stack echo through an agent restart, new selection, old-address refusal and final teardown. |
-| In Progress | Gate | 8E · Prove the guarantee | Pending confirmation on the migrated PostgreSQL store. The Linux namespace test passed for co-location and relay. |
+| Complete | Gate | 8E · Prove the guarantee | [CI for PR #11](https://github.com/danthegoodman1/wirenet/actions/runs/48987147528) passed PostgreSQL migration, simulation and Linux tests. Local dual-stack echo passed for co-location and relay. |
 
 ## Phase 9 — Give every eligible backend a share
 
@@ -207,7 +207,7 @@ For each phase, add a failing regression first. Check simulator properties indep
 | Status | Type | Item | Evidence / Gap |
 | --- | --- | --- | --- |
 | Complete | Finding | 9A · Reproduced zero-share replicas | Calling [Assign](https://github.com/danthegoodman1/wirenet/blob/7ec2981fd1b5f0bf15940b8e12d289a985849106/internal/slots/slots.go#L22) with the [existing `ids` fixture](https://github.com/danthegoodman1/wirenet/blob/7ec2981fd1b5f0bf15940b8e12d289a985849106/internal/slots/slots_test.go#L12) left 2 of 200, 76 of 512 and 391 of 1,024 backends with zero slots. Every client with those IDs makes the same choice. [The simulator](https://github.com/danthegoodman1/wirenet/blob/7ec2981fd1b5f0bf15940b8e12d289a985849106/internal/sim/checks.go#L344) calls the production assignment for its expected table. |
-| Incomplete | Decision | 9B · Choose balance and movement guarantees | Missing an explicit trade-off in [service selection](SPEC.md#service-addresses-and-selection). Serving every backend is more valuable than minimizing rule updates when replicas would otherwise sit idle. |
-| Incomplete | Work | 9C · Enforce the chosen contract | Missing a shared [slot count](https://github.com/danthegoodman1/wirenet/blob/7ec2981fd1b5f0bf15940b8e12d289a985849106/internal/nft/nft.go#L56), transactional capacity check, handling for existing oversized services and a deterministic assignment meeting the agreed bounds. |
-| Incomplete | Test | 9D · Check coverage independently | Missing an independent simulator invariant for eligible owners, balance and movement, plus boundary and dual-stack tests. |
-| Incomplete | Gate | 9E · Verify cost and coverage | Missing proof of zero omitted backends, safe rejection above capacity and measured nftables rewrite cost under churn. |
+| Complete | Decision | 9B · Choose balance and movement guarantees | [Service selection](SPEC.md#service-addresses-and-selection) keeps rendezvous winners and repairs only omitted shares. Movement is bounded by ordinary changes plus omissions before and after. |
+| Complete | Work | 9C · Enforce the chosen contract | `slots.Count`, `slots.cover` and `Plane.reconcileEdges` enforce coverage and capacity. Legacy oversized services cannot grow. Member swaps remain possible. |
+| Complete | Test | 9D · Check coverage independently | `TestCoverageAndMovement` checks minimal repairs, order independence, removal bounds and legacy tables. The simulator checks installed owners against eligible addresses in both families without calling assignment. |
+| Complete | Gate | 9E · Verify cost and coverage | `TestBackendCapacityAndReplacement` exercises the first rejected attach and a swap at the limit. `BenchmarkSlotRewrite` applied 1,200 successful dual-stack Linux transactions. [Measurements and comparison](SPEC.md#service-addresses-and-selection). |

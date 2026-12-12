@@ -775,7 +775,11 @@ func (p *Plane) Attach(tx store.Tx, now time.Time, host model.HostID, req api.At
 	if err := tx.PutInterface(iface); err != nil {
 		return store.Interface{}, "", err
 	}
-	held, err := p.reconcileEdges(tx, now, &n, interfaceScope(iface.ID))
+	sc := interfaceScope(iface.ID)
+	if replaced == "" {
+		sc.addingTo = svc.ID
+	}
+	held, err := p.reconcileEdges(tx, now, &n, sc)
 	if err != nil {
 		return store.Interface{}, "", err
 	}

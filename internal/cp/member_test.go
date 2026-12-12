@@ -2,6 +2,7 @@ package cp
 
 import (
 	"errors"
+	"fmt"
 	"net/netip"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/danthegoodman1/wirenet/internal/api"
 	"github.com/danthegoodman1/wirenet/internal/model"
+	"github.com/danthegoodman1/wirenet/internal/slots"
 	"github.com/danthegoodman1/wirenet/internal/store"
 	"github.com/danthegoodman1/wirenet/internal/store/mem"
 )
@@ -247,6 +249,34 @@ func TestMembersReachTheStateTheirPeersHold(t *testing.T) {
 		}
 		if names[next.ID] != "etcd-1.etcd" || names[plain.ID] != "" || len(names) != 2 {
 			t.Errorf("after the replacement, etcd's backends carry names %v; want etcd-1.etcd on %s", names, next.ID)
+		}
+	})
+}
+
+func TestBackendCapacityAndReplacement(t *testing.T) {
+	eachStore(t, func(t *testing.T, f *fixture) {
+		n := f.network(api.CreateNetwork{Name: "shop"})
+		svc := f.service("shop", "db", false)
+		h := f.host("h")
+		f.update(func(tx store.Tx) error {
+			for j := 1; j < slots.Count; j++ {
+				i := store.Interface{ID: model.InterfaceID(fmt.Sprintf("if-%05d", j)), Host: h, Network: n.ID, Service: svc.ID, Kind: api.Workload, State: api.Live, Addr6: alloc6(&n), Expires: f.now.Add(time.Hour)}
+				if err := tx.PutInterface(i); err != nil {
+					return err
+				}
+			}
+			return tx.PutNetwork(n)
+		})
+		last, _ := f.member("h", "shop", "db", "last", false)
+		extra := f.memberRequest("h", "shop", "db", "extra", true)
+		if _, _, err := f.tryAttach(extra); apiCode(err) != api.CodeExhausted {
+			t.Fatalf("over capacity: %v", err)
+		}
+		if _, err := f.holder(svc.ID, "extra"); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("failed attach left a holder: %v", err)
+		}
+		if _, old := f.member("h", "shop", "db", "last", true); old != last.ID {
+			t.Fatalf("replaced %s, want %s", old, last.ID)
 		}
 	})
 }

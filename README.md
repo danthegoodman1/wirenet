@@ -221,7 +221,7 @@ table inet wirenet {
 }
 ```
 
-The slot count stays fixed, so a backend change rewrites only the slots whose backend moved. Conntrack pins each connection to its backend and translates the replies, so the application sees answers from the address it dialed. IPv6 is always on; IPv4 is opt-in per service.
+Each service supports up to 1,024 live backends. Every eligible backend gets at least one slot in each family. The agent rewrites only changed slots, including any it redistributes to give a backend its first slot. Conntrack pins each connection to its backend and translates the replies, so the application sees answers from the address it dialed. IPv6 is always on; IPv4 is opt-in per service.
 
 A service's members can hold names, for software whose members address each other one by one, such as etcd. An attach with `--member etcd-1` makes `etcd-1.etcd.shop.internal` resolve to that workload's own address, while `etcd.shop.internal` still spreads connections over every member. One live workload holds a name. `--replace` revokes the holder and hands the name over in one transaction, so a member moves hosts while its peers keep their configuration, and the replaced process reaches none of them:
 

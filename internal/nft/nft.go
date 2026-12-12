@@ -47,13 +47,14 @@ import (
 	"strings"
 
 	"github.com/danthegoodman1/wirenet/internal/model"
+	"github.com/danthegoodman1/wirenet/internal/slots"
 )
 
 // Table is the table's name in the inet family.
 const Table = "wirenet"
 
 // Slots is the length of every slot map.
-const Slots = 1024
+const Slots = slots.Count
 
 // Family is an address family.
 type Family int

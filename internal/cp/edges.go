@@ -9,12 +9,14 @@ import (
 	"github.com/danthegoodman1/wirenet/internal/api"
 	"github.com/danthegoodman1/wirenet/internal/compile"
 	"github.com/danthegoodman1/wirenet/internal/model"
+	"github.com/danthegoodman1/wirenet/internal/slots"
 	"github.com/danthegoodman1/wirenet/internal/store"
 )
 
 // scope limits an edge reconciliation to the pairs a change can affect.
 type scope struct {
 	iface    model.InterfaceID
+	addingTo model.ServiceID // a new attach that grows this service
 	service  model.ServiceID
 	services [2]model.ServiceID
 	all      bool
@@ -142,6 +144,19 @@ func (p *Plane) reconcileEdges(tx store.Tx, now time.Time, n *store.Network, sc 
 	ifaces, err := tx.Interfaces(n.ID)
 	if err != nil {
 		return holdings{}, err
+	}
+	// Check backend capacity before allocating any ports. A replacement
+	// leaves the count unchanged, even for an oversized legacy service.
+	if sc.addingTo != "" && len(ifaces) > slots.Count {
+		backends := 0
+		for _, i := range ifaces {
+			if i.Service == sc.addingTo && i.State == api.Live && compile.Built(i) {
+				backends++
+			}
+		}
+		if backends > slots.Count {
+			return holdings{}, apiErr(api.CodeExhausted, "service %s can hold at most %d live backends", sc.addingTo, slots.Count)
+		}
 	}
 	rules, err := tx.Rules(n.ID)
 	if err != nil {

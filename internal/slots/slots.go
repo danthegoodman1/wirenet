@@ -2,15 +2,15 @@
 
 // Package slots assigns a service's fixed slots to its backends.
 //
-// Each slot goes to the backend with the highest score for that slot, a hash
-// of the slot and the backend's identifier: rendezvous hashing, per slot. Any
-// two agents given the same backends build the same table, so nothing about
-// the table is stored or pushed, and the table moves as little as a backend
-// change allows: removing a backend reassigns only its own slots, and adding
-// one takes only the slots it now wins.
+// Rendezvous hashing gives each slot to the backend with the highest
+// score. If that leaves any backend unrepresented, take one slot for
+// each of them from the largest shares. The result depends only on IDs.
 package slots
 
 import (
+	"cmp"
+	"slices"
+
 	"github.com/danthegoodman1/wirenet/internal/model"
 )
 
@@ -23,6 +23,7 @@ func Assign(backends []model.InterfaceID) []int {
 	if len(backends) == 0 {
 		return nil
 	}
+	counts := make([]int, len(backends))
 	hashes := make([]uint64, len(backends))
 	for i, b := range backends {
 		hashes[i] = fnv1a(string(b))
@@ -37,8 +38,42 @@ func Assign(backends []model.InterfaceID) []int {
 			}
 		}
 		table[slot] = best
+		counts[best]++
+	}
+	// Existing oversized services keep their original assignment until
+	// they shrink. New attaches cannot grow one past Count.
+	if len(backends) <= Count {
+		cover(backends, hashes, counts, table)
 	}
 	return table
+}
+
+// Each omitted owner needs one move, and until all are covered some
+// donor must have at least two slots. Break ties by the incoming owner's
+// score, then slot number. Never depend on the order of the input.
+func cover(backends []model.InterfaceID, hashes []uint64, counts, table []int) {
+	var missing []int
+	for i, n := range counts {
+		if n == 0 {
+			missing = append(missing, i)
+		}
+	}
+	slices.SortFunc(missing, func(i, j int) int { return cmp.Compare(backends[i], backends[j]) })
+	for _, i := range missing {
+		best, largest, high := 0, 0, uint64(0)
+		for slot, owner := range table {
+			if counts[owner] < largest {
+				continue
+			}
+			score := mix(hashes[i] ^ (uint64(slot) * 0x9e3779b97f4a7c15))
+			if counts[owner] > largest || score > high {
+				best, largest, high = slot, counts[owner], score
+			}
+		}
+		counts[table[best]]--
+		table[best] = i
+		counts[i]++
+	}
 }
 
 func mix(z uint64) uint64 {
